@@ -18,12 +18,23 @@ import streamlit as st
 
 st.set_page_config(page_title="Invoice PDF to Excel Extractor (Turbo)", page_icon="⚡", layout="wide")
 st.title("⚡ Building Material Invoice PDF to Excel Extractor")
-st.caption("Formula-Based Excel • Single Merged Remark per Invoice • Smart Dispatch Parser • Google Drive Fast Import")
+st.caption("Smart Order-Independent Parser • Formula-Based Excel • Single Merged Remark • Google Drive Fast Import")
 
 DATE_PAT = r"(?:\d{1,2}[-/\.](?:[A-Za-z]{3,9}|\d{1,2})[-/\.]\d{2,4})"
 MONTH_YR_PAT = r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[-\s/]?\d{2,4}\b"
 NUM_PAT = r"\d+(?:,\d+)*(?:\.\d+)?"
 VEH_PAT = r"\b(?:[A-Z]{2}\s*-?\s*\d{1,2}\s*-?\s*[A-Z]{1,3}\s*-?\s*\d{1,4}|[A-Z]{2,3}\s*-?\s*\d{3,4})\b"
+# Known building material patterns — detected anywhere in the row regardless of column order
+METAL_PAT = (
+    r"\b(?:"
+    r"\d{1,2}\s*MM(?:\s*(?:METAL|AGGREGATE|KAPCHI|GRIT))?"
+    r"|C\.?\s*SAND|M\.?\s*SAND|R\.?\s*SAND|P\.?\s*SAND"
+    r"|CRUSH(?:ED)?\s*SAND|WASH(?:ED)?\s*SAND|RIVER\s*SAND|PLASTER\s*SAND"
+    r"|G\.?\s*S\.?\s*B\.?|W\.?\s*M\.?\s*M\.?"
+    r"|STONE\s*DUST|CRUSH\s*DUST|DUST"
+    r"|RUBBLE|MURUM|KAPCHI|SOLING|BOULDER|WATER|METAL|AGGREGATE"
+    r")\b"
+)
 
 MASTER_COLUMNS = [
     "Invoice Date", "Bill No", "Bill To Name", "Bill To Address",
@@ -81,6 +92,9 @@ def normalize_metal(metal_str: str) -> str:
     m = re.sub(r"\s+", " ", metal_str.strip().upper())
     m = re.sub(r"^(\d+)\s*MM$", r"\1 MM", m)
     m = re.sub(r"^C\.?\s*SAND$", "C. SAND", m)
+    m = re.sub(r"^M\.?\s*SAND$", "M. SAND", m)
+    m = re.sub(r"^R\.?\s*SAND$", "R. SAND", m)
+    m = re.sub(r"^G\.?\s*S\.?\s*B\.?$", "GSB", m)
     return m
 
 
@@ -127,51 +141,67 @@ def extract_header_dispatch_fallback(p1_lines: List[str]) -> Tuple[str, str, str
     return h_date, h_challan, h_veh
 
 
-def extract_dispatch_fields_from_left(left_str: str) -> Tuple[str, str, str, str]:
+def extract_dispatch_fields_smart(text: str) -> Tuple[str, str, str, str]:
     """
-    Robustly extracts (dispatch_date, challan_no, vehicle_no, metal_type)
-    from text before TON/Rate/Amount — ignores standalone Month-Year labels like 'Mar-26'.
+    Order-independent token extractor for manual invoices.
+    Plucks Date, Metal Type, Vehicle No, and Challan No from ANY column position.
     """
-    work = left_str.strip()
+    work = text.strip()
 
-    # 1. Extract full Dispatch Date (e.g., 27-Oct-26, 09/04/2026)
+    # 1. Pluck Dispatch Date anywhere
     d_date = ""
     m_dt = re.search(DATE_PAT, work)
     if m_dt:
         d_date = parse_date_ddmmyyyy(m_dt.group(0))
         work = (work[: m_dt.start()] + "  " + work[m_dt.end() :]).strip()
 
-    # 2. Remove standalone Month-Year labels like "Mar-26", "Apr-26" so they aren't treated as Vehicle No
+    # 2. Remove standalone Month-Year labels like "Mar-26", "Apr-26"
     work = re.sub(MONTH_YR_PAT, "  ", work, flags=re.IGNORECASE).strip()
 
-    # 3. Extract Vehicle No anywhere (full or short format)
+    # 3. Pluck Known Metal Type anywhere (before Vehicle/Challan so "10 MM" or "C. SAND" is never confused)
+    metal_raw = ""
+    m_met = re.search(METAL_PAT, work, re.IGNORECASE)
+    if m_met:
+        metal_raw = m_met.group(0).strip()
+        work = (work[: m_met.start()] + "  " + work[m_met.end() :]).strip()
+
+    # 4. Pluck Vehicle No anywhere (full or short format)
     veh_no = ""
     m_vh = re.search(VEH_PAT, work, re.IGNORECASE)
     if m_vh:
         veh_no = re.sub(r"\s+", " ", m_vh.group(0).strip().upper())
         work = (work[: m_vh.start()] + "  " + work[m_vh.end() :]).strip()
 
-    # 4. Separate remaining tokens into Challan No & Metal Type
-    cols = [c.strip() for c in re.split(r"\s{2,}", work) if c.strip()]
+    # 5. Classify remaining tokens into Challan No vs Fallback Metal Name
+    rem_tokens = [c.strip() for c in re.split(r"\s{2,}", work) if c.strip()]
     challan_no = ""
-    metal_raw = ""
+    extra_metal_parts = []
 
-    if len(cols) >= 2:
-        metal_raw = cols[-1]
-        rem = cols[:-1]
-        for tok in rem:
-            if not veh_no and re.search(r"[A-Za-z]", tok) and re.search(r"\d", tok):
-                veh_no = re.sub(r"\s+", " ", tok.upper())
-            elif not challan_no:
+    for tok in rem_tokens:
+        # Pure number or numeric code (e.g. 427, 38, 12/26) -> Challan No
+        if re.fullmatch(r"\d+(?:[/\-]\d+)?", tok):
+            if not challan_no:
                 challan_no = tok
-    elif len(cols) == 1:
-        single = cols[0]
-        m_ch_m = re.match(r"^(\d+[A-Za-z0-9/\-]*)(?!\s*MM\b)\s+(.+)$", single, re.IGNORECASE)
-        if m_ch_m and (d_date or veh_no):
-            challan_no = m_ch_m.group(1).strip()
-            metal_raw = m_ch_m.group(2).strip()
+        # Alphanumeric code with digits (if vehicle wasn't found yet)
+        elif not veh_no and re.search(r"[A-Za-z]", tok) and re.search(r"\d", tok) and len(tok) <= 14:
+            veh_no = re.sub(r"\s+", " ", tok.upper())
         else:
-            metal_raw = single
+            extra_metal_parts.append(tok)
+
+    # If known METAL_PAT didn't match, use remaining alphabetic text as Metal Type
+    if not metal_raw and extra_metal_parts:
+        candidate = " ".join(extra_metal_parts).strip()
+        # Handle single-space "38 SOME METAL" or "SOME METAL 427"
+        m_after = re.match(r"^(.+?[A-Za-z].*?)\s+(\d+)$", candidate)
+        m_before = re.match(r"^(\d+)\s+(.+?[A-Za-z].*)$", candidate)
+        if m_after and not challan_no:
+            metal_raw = m_after.group(1).strip()
+            challan_no = m_after.group(2).strip()
+        elif m_before and not challan_no:
+            challan_no = m_before.group(1).strip()
+            metal_raw = m_before.group(2).strip()
+        else:
+            metal_raw = candidate
 
     return d_date, challan_no, veh_no, normalize_metal(metal_raw)
 
@@ -277,7 +307,7 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             hsn_code = m_hsn.group(1).strip()
             break
 
-    # 5. Extract Page 1 Table Rows
+    # 5. Extract Page 1 Table Rows (Order-Independent)
     tbl_start, tbl_end = None, None
     for idx, line in enumerate(p1_lines):
         if tbl_start is None and (
@@ -309,13 +339,13 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
 
             left_str, ton_s, rate_s, amt_s = m_tail.groups()
             ton_val, rate_val, amt_val = to_float(ton_s), to_float(rate_s), to_float(amt_s)
-            d_date, challan_no, veh_no, metal_norm = extract_dispatch_fields_from_left(left_str)
+            d_date, challan_no, veh_no, metal_norm = extract_dispatch_fields_smart(left_str)
 
             if not metal_norm:
                 continue
             summary_rates[metal_norm] = rate_val
 
-            if d_date or veh_no or (challan_no and not challan_no.isdigit()):
+            if d_date or veh_no:
                 p1_dispatch_rows.append({
                     "dispatch_date": d_date or hdr_date,
                     "challan_no": challan_no or hdr_challan,
@@ -328,7 +358,7 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             else:
                 p1_summary_rows.append({
                     "dispatch_date": hdr_date or invoice_date,
-                    "challan_no": hdr_challan,
+                    "challan_no": challan_no or hdr_challan,
                     "vehicle_no": hdr_veh,
                     "metal_type": metal_norm,
                     "ton": ton_val,
@@ -336,7 +366,7 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
                     "amount": amt_val,
                 })
 
-    # 6. Extract Page 2+ Challan / Dispatch Table (Single-Space Safe!)
+    # 6. Extract Page 2+ Challan / Dispatch Table (Order-Independent)
     p2_dispatch_rows: List[dict] = []
     for page in reader.pages[1:]:
         p_text = page.extract_text(extraction_mode="layout") or ""
@@ -351,8 +381,9 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
                 continue
 
             ton_val = to_float(m_ton_end.group(1))
+            # Strip leading Sr. No. before date if present
             dispatch_slice = s[m_dt.start() : m_ton_end.start()].strip()
-            d_date, challan_no, veh_no, metal_norm = extract_dispatch_fields_from_left(dispatch_slice)
+            d_date, challan_no, veh_no, metal_norm = extract_dispatch_fields_smart(dispatch_slice)
 
             if d_date or veh_no or challan_no:
                 p2_dispatch_rows.append({
