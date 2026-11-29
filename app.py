@@ -27,7 +27,7 @@ st.set_page_config(
 
 st.title("⚡ Building Material Invoice PDF to Excel Extractor")
 st.caption(
-    "1 Row = 1 Metal Type per Bill • Combined Remark (Disp Date - Ch No - Veh No) • Google Drive Fast Import • Missing Invoice Alert"
+    "Top Header (Saikrupa Details) • 1 Row = 1 Metal Type per Bill • Combined Remark • Google Drive Fast Import"
 )
 
 # ==========================================
@@ -96,7 +96,6 @@ def get_financial_year(date_str: str) -> str:
 def parse_pdf_invoice(
     pdf_bytes: bytes,
     source_filename: str,
-    default_company_info: Dict[str, str],
 ) -> List[dict]:
     reader = PdfReader(io.BytesIO(pdf_bytes))
     if not reader.pages:
@@ -208,20 +207,13 @@ def parse_pdf_invoice(
     if not customer_state and customer_gst_pan.startswith("27"):
         customer_state = "Maharashtra"
 
-    # 4. HSN Code & Company Name
+    # 4. HSN Code
     hsn_code = ""
-    detected_company_name = ""
     for line in p1_lines:
-        if not hsn_code:
-            m_hsn = re.search(r"HSN\s*CODE\.?\s*[:\-]?\s*([0-9]+)", line, re.IGNORECASE)
-            if m_hsn:
-                hsn_code = m_hsn.group(1).strip()
-        if not detected_company_name:
-            m_comp = re.search(r"^Name\s*[:\-]\s*([A-Za-z0-9\s&\.\-]+?)(?:\s{3,}|$)", line.strip())
-            if m_comp:
-                detected_company_name = m_comp.group(1).strip()
-
-    company_name = detected_company_name or default_company_info["company_name"]
+        m_hsn = re.search(r"HSN\s*CODE\.?\s*[:\-]?\s*([0-9]+)", line, re.IGNORECASE)
+        if m_hsn:
+            hsn_code = m_hsn.group(1).strip()
+            break
 
     # 5. Extract Page 1 Table Rows
     tbl_start = None
@@ -397,9 +389,6 @@ def parse_pdf_invoice(
                 "Bill No": bill_no_clean,
                 "Bill No (Num)": bill_num_int,
                 "Invoice Date": invoice_date,
-                "Company Name": company_name,
-                "Company GSTIN": default_company_info["company_gstin"],
-                "Company PAN": default_company_info["company_pan"],
                 "Bill To Name": bill_to_name,
                 "Bill To Address": bill_to_address,
                 "Shipping Address": shipping_address,
@@ -445,9 +434,6 @@ def parse_pdf_invoice(
                 "Bill No": bill_no_clean,
                 "Bill No (Num)": bill_num_int,
                 "Invoice Date": invoice_date,
-                "Company Name": company_name,
-                "Company GSTIN": default_company_info["company_gstin"],
-                "Company PAN": default_company_info["company_pan"],
                 "Bill To Name": bill_to_name,
                 "Bill To Address": bill_to_address,
                 "Shipping Address": shipping_address,
@@ -464,7 +450,6 @@ def parse_pdf_invoice(
                 "SGST (2.5%)": sgst,
                 "IGST (5%)": igst,
                 "Line Total": line_total,
-                # Shown only on 1st row of each Bill No. so Excel SUM() stays exact
                 "Invoice Round Off": inv_round_off if idx == 0 else None,
                 "Invoice Grand Total": inv_grand_total if idx == 0 else None,
                 "Source File": source_filename,
@@ -525,9 +510,31 @@ def extract_pdfs_from_uploads(uploaded_files) -> List[Tuple[str, bytes]]:
     return pdf_list
 
 
+def load_existing_master_excel(excel_file) -> pd.DataFrame:
+    """Auto-detects header row (works for both top-header and standard Excel files)."""
+    raw_bytes = excel_file.getvalue()
+    xls = pd.ExcelFile(io.BytesIO(raw_bytes))
+    if "Master_Invoice_Data" not in xls.sheet_names:
+        raise ValueError("'Master_Invoice_Data' sheet nahi mili.")
+
+    preview = pd.read_excel(io.BytesIO(raw_bytes), sheet_name="Master_Invoice_Data", header=None, nrows=10)
+    header_row = 0
+    for idx, row in preview.iterrows():
+        row_vals = [str(v).strip() for v in row.values]
+        if "Bill No" in row_vals:
+            header_row = idx
+            break
+
+    df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name="Master_Invoice_Data", header=header_row)
+    # Drop old company columns if loading from an older export
+    drop_cols = [c for c in ["Company Name", "Company GSTIN", "Company PAN", "Company Details"] if c in df.columns]
+    if drop_cols:
+        df = df.drop(columns=drop_cols)
+    return df
+
+
 def process_pdf_batch(
     pdf_items: List[Tuple[str, bytes]],
-    default_company_info: Dict[str, str],
     overwrite_duplicates: bool,
 ):
     total_pdfs = len(pdf_items)
@@ -550,7 +557,7 @@ def process_pdf_batch(
     parsed_results = []
     with ThreadPoolExecutor(max_workers=8) as executor:
         futures = {
-            executor.submit(parse_pdf_invoice, fbytes, fname, default_company_info): fname
+            executor.submit(parse_pdf_invoice, fbytes, fname): fname
             for fname, fbytes in pdf_items
         }
         for done_idx, future in enumerate(as_completed(futures), start=1):
@@ -631,43 +638,102 @@ def find_missing_invoices(master_df: pd.DataFrame) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False)
-def generate_excel_bytes(master_df: pd.DataFrame, missing_df: pd.DataFrame) -> bytes:
+def generate_excel_bytes(
+    master_df: pd.DataFrame,
+    missing_df: pd.DataFrame,
+    company_name: str,
+    company_address: str,
+    company_gstin: str,
+    company_pan: str,
+) -> bytes:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        master_df.to_excel(writer, sheet_name="Master_Invoice_Data", index=False)
+        # Leave Rows 1-3 for Saikrupa Details and Row 4 blank; Table starts at Row 5 (startrow=4)
+        master_df.to_excel(writer, sheet_name="Master_Invoice_Data", index=False, startrow=4)
         missing_df.to_excel(writer, sheet_name="Missing_Invoices", index=False)
 
         wb = writer.book
         header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
         header_font = Font(color="FFFFFF", bold=True, size=11)
+        company_bg = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
         alert_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
 
-        for sheet_name in wb.sheetnames:
-            ws = wb[sheet_name]
-            ws.freeze_panes = "A2"
-            ws.auto_filter.ref = ws.dimensions
+        # --- Style Master_Invoice_Data ---
+        ws = wb["Master_Invoice_Data"]
+        num_cols = max(len(master_df.columns), 1)
+        last_col_letter = get_column_letter(num_cols)
 
-            for cell in ws[1]:
-                cell.fill = header_fill
-                cell.font = header_font
-                cell.alignment = Alignment(horizontal="center", vertical="center")
+        # Row 1: Saikrupa Name
+        ws.merge_cells(f"A1:{last_col_letter}1")
+        ws["A1"] = company_name
+        ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="1F4E78")
+        ws["A1"].alignment = Alignment(horizontal="left", vertical="center")
+        ws["A1"].fill = company_bg
+        ws.row_dimensions[1].height = 24
 
-            for col_idx, col_cells in enumerate(ws.columns, start=1):
-                header_val = str(col_cells[0].value or "")
-                max_len = 0
-                for cell in col_cells:
-                    val = str(cell.value) if cell.value is not None else ""
-                    if len(val) > max_len:
-                        max_len = len(val)
-                    if sheet_name == "Missing_Invoices" and cell.row > 1:
-                        cell.fill = alert_fill
-                    if cell.row > 1 and "Remark" in header_val:
-                        cell.alignment = Alignment(wrap_text=True, vertical="top")
+        # Row 2: Address
+        ws.merge_cells(f"A2:{last_col_letter}2")
+        ws["A2"] = f"Address: {company_address}"
+        ws["A2"].font = Font(name="Calibri", size=11, bold=False, color="000000")
+        ws["A2"].alignment = Alignment(horizontal="left", vertical="center")
+        ws["A2"].fill = company_bg
+        ws.row_dimensions[2].height = 20
 
+        # Row 3: GST & PAN No
+        ws.merge_cells(f"A3:{last_col_letter}3")
+        ws["A3"] = f"GSTIN: {company_gstin}   |   PAN: {company_pan}"
+        ws["A3"].font = Font(name="Calibri", size=11, bold=True, color="000000")
+        ws["A3"].alignment = Alignment(horizontal="left", vertical="center")
+        ws["A3"].fill = company_bg
+        ws.row_dimensions[3].height = 20
+
+        # Row 4: Blank spacing row
+        ws.row_dimensions[4].height = 10
+
+        # Freeze panes below Row 5 (table header) & set AutoFilter on Row 5 onwards
+        ws.freeze_panes = "A6"
+        ws.auto_filter.ref = f"A5:{last_col_letter}{5 + len(master_df)}"
+
+        # Style Table Header (Row 5)
+        for cell in ws[5]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        # Auto-fit columns based on Row 5 onwards
+        for col_idx in range(1, num_cols + 1):
+            header_val = str(ws.cell(row=5, column=col_idx).value or "")
+            max_len = len(header_val)
+            for row_idx in range(6, ws.max_row + 1):
+                cell = ws.cell(row=row_idx, column=col_idx)
+                val = str(cell.value) if cell.value is not None else ""
+                if len(val) > max_len:
+                    max_len = len(val)
                 if "Remark" in header_val:
-                    ws.column_dimensions[get_column_letter(col_idx)].width = 50
-                else:
-                    ws.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 4, 38)
+                    cell.alignment = Alignment(wrap_text=True, vertical="top")
+
+            if "Remark" in header_val:
+                ws.column_dimensions[get_column_letter(col_idx)].width = 50
+            else:
+                ws.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 4, 38)
+
+        # --- Style Missing_Invoices ---
+        ws_miss = wb["Missing_Invoices"]
+        ws_miss.freeze_panes = "A2"
+        ws_miss.auto_filter.ref = ws_miss.dimensions
+        for cell in ws_miss[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+        for col_idx, col_cells in enumerate(ws_miss.columns, start=1):
+            max_len = 0
+            for cell in col_cells:
+                val = str(cell.value) if cell.value is not None else ""
+                if len(val) > max_len:
+                    max_len = len(val)
+                if cell.row > 1:
+                    cell.fill = alert_fill
+            ws_miss.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 4, 38)
 
     return output.getvalue()
 
@@ -679,19 +745,18 @@ if "master_df" not in st.session_state:
     st.session_state.master_df = pd.DataFrame()
 
 # ==========================================
-# SIDEBAR: COMPANY HEADER & MASTER EXCEL
+# SIDEBAR: SAIKRUPA TOP HEADER & MASTER EXCEL
 # ==========================================
 with st.sidebar:
-    st.header("🏢 Company Header")
-    comp_name = st.text_input("Company Name", value="SAIKRUPA ENTERPRISES")
-    comp_gstin = st.text_input("Company GSTIN", value="27AZRPP3943M1ZH")
-    comp_pan = st.text_input("Company PAN", value="AZRPP3943M")
-
-    default_company_info = {
-        "company_name": comp_name.strip(),
-        "company_gstin": comp_gstin.strip(),
-        "company_pan": comp_pan.strip(),
-    }
+    st.header("🏢 Saikrupa Header (Top 3 Rows)")
+    comp_name = st.text_input("Company Name (Row 1)", value="SAIKRUPA ENTERPRISES")
+    comp_address = st.text_area(
+        "Address (Row 2)",
+        value="At. Khandwal, Post. Amane, Tal. Bhiwandi, Dist. Thane.",
+        height=70,
+    )
+    comp_gstin = st.text_input("GSTIN (Row 3)", value="27AZRPP3943M1ZH")
+    comp_pan = st.text_input("PAN No (Row 3)", value="AZRPP3943M")
 
     st.divider()
     st.subheader("1️⃣ Purana Master Excel Load Karein")
@@ -704,13 +769,9 @@ with st.sidebar:
 
     if load_clicked and master_excel is not None:
         try:
-            xls = pd.ExcelFile(master_excel)
-            if "Master_Invoice_Data" in xls.sheet_names:
-                st.session_state.master_df = pd.read_excel(xls, sheet_name="Master_Invoice_Data")
-                bill_cnt = st.session_state.master_df["Bill No"].nunique()
-                st.success(f"✅ {bill_cnt} purane invoices ({len(st.session_state.master_df)} rows) load ho gaye!")
-            else:
-                st.error("'Master_Invoice_Data' sheet nahi mili.")
+            st.session_state.master_df = load_existing_master_excel(master_excel)
+            bill_cnt = st.session_state.master_df["Bill No"].nunique()
+            st.success(f"✅ {bill_cnt} purane invoices ({len(st.session_state.master_df)} rows) load ho gaye!")
         except Exception as e:
             st.error(f"Error: {e}")
 
@@ -752,7 +813,7 @@ with upload_tab1:
             try:
                 with st.spinner("Google Drive se file fetch ho rahi hai (1-2 sec)..."):
                     pdf_items = download_from_gdrive(gdrive_url)
-                process_pdf_batch(pdf_items, default_company_info, overwrite_duplicates)
+                process_pdf_batch(pdf_items, overwrite_duplicates)
             except Exception as e:
                 st.error(f"❌ Error: {e}")
 
@@ -772,7 +833,7 @@ with upload_tab2:
     if direct_clicked and uploaded_files:
         with st.spinner("Files unpack ho rahi hain..."):
             pdf_items = extract_pdfs_from_uploads(uploaded_files)
-        process_pdf_batch(pdf_items, default_company_info, overwrite_duplicates)
+        process_pdf_batch(pdf_items, overwrite_duplicates)
 
 # ==========================================
 # DASHBOARD, MISSING INVOICE ALERT & EXPORT
@@ -801,6 +862,11 @@ if not st.session_state.master_df.empty:
     tab1, tab2 = st.tabs(["📊 Master Invoice Data (Metal-Wise)", "⚠️ Missing Invoices"])
 
     with tab1:
+        st.markdown(
+            f"**{comp_name.strip()}**  \n"
+            f"Address: {comp_address.strip()}  \n"
+            f"GSTIN: `{comp_gstin.strip()}` | PAN: `{comp_pan.strip()}`"
+        )
         st.dataframe(st.session_state.master_df, use_container_width=True, hide_index=True)
 
     with tab2:
@@ -809,7 +875,14 @@ if not st.session_state.master_df.empty:
         else:
             st.dataframe(missing_df, use_container_width=True, hide_index=True)
 
-    excel_bytes = generate_excel_bytes(st.session_state.master_df, missing_df)
+    excel_bytes = generate_excel_bytes(
+        st.session_state.master_df,
+        missing_df,
+        comp_name.strip(),
+        comp_address.strip(),
+        comp_gstin.strip(),
+        comp_pan.strip(),
+    )
     st.download_button(
         label="⬇️ Download Updated Master Excel (.xlsx)",
         data=excel_bytes,
