@@ -27,7 +27,7 @@ st.set_page_config(
 
 st.title("⚡ Building Material Invoice PDF to Excel Extractor")
 st.caption(
-    "Top Header (Saikrupa Details) • Single Bill No Column • 1 Row = 1 Metal Type • Remark After Grand Total • Google Drive Fast Import"
+    "Top Header (Saikrupa Details) • Single Bill No Column • 1 Row = 1 Metal Type • Full Data in Missing Invoices Sheet • Google Drive Fast Import"
 )
 
 # ==========================================
@@ -36,6 +36,58 @@ st.caption(
 DATE_PAT = r"(?:\d{1,2}[-/\.](?:[A-Za-z]{3,9}|\d{1,2})[-/\.]\d{2,4})"
 NUM_PAT = r"\d+(?:,\d+)*(?:\.\d+)?"
 VEH_PAT = r"\b(?:[A-Z]{2}\s*-?\s*\d{1,2}\s*-?\s*[A-Z]{1,3}\s*-?\s*\d{1,4}|[A-Z]{2,3}\s*-?\s*\d{3,4})\b"
+
+MASTER_COLUMNS = [
+    "Financial Year",
+    "Bill No",
+    "Invoice Date",
+    "Bill To Name",
+    "Bill To Address",
+    "Shipping Address",
+    "Customer GST/PAN",
+    "Customer State",
+    "HSN Code",
+    "Trips",
+    "Metal Type",
+    "TON",
+    "Rate",
+    "Amount (TON x Rate)",
+    "CGST (2.5%)",
+    "SGST (2.5%)",
+    "IGST (5%)",
+    "Line Total",
+    "Invoice Round Off",
+    "Invoice Grand Total",
+    "Remark (Disp Date - Ch No - Veh No)",
+    "Source File",
+]
+
+MISSING_COLUMNS = [
+    "Missing / Expected Bill No",
+    "Status",
+    "PDF Printed Bill No",
+    "Financial Year",
+    "Invoice Date",
+    "Bill To Name",
+    "Bill To Address",
+    "Shipping Address",
+    "Customer GST/PAN",
+    "Customer State",
+    "HSN Code",
+    "Trips",
+    "Metal Type",
+    "TON",
+    "Rate",
+    "Amount (TON x Rate)",
+    "CGST (2.5%)",
+    "SGST (2.5%)",
+    "IGST (5%)",
+    "Line Total",
+    "Invoice Round Off",
+    "Invoice Grand Total",
+    "Remark (Disp Date - Ch No - Veh No)",
+    "Source File",
+]
 
 
 def parse_date_ddmmyyyy(raw: str) -> str:
@@ -74,6 +126,13 @@ def extract_bill_number_int(bill_no: str) -> Optional[int]:
     digits = re.findall(r"\d+", str(bill_no))
     if digits:
         return int(digits[-1])
+    return None
+
+
+def extract_filename_bill_int(filename: str) -> Optional[int]:
+    m = re.match(r"^\s*(\d+)", str(filename).strip())
+    if m:
+        return int(m.group(1))
     return None
 
 
@@ -507,37 +566,12 @@ def extract_pdfs_from_uploads(uploaded_files) -> List[Tuple[str, bytes]]:
 
 
 def reorder_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Ensures Remark column always stays right after Invoice Grand Total."""
-    preferred_order = [
-        "Financial Year",
-        "Bill No",
-        "Invoice Date",
-        "Bill To Name",
-        "Bill To Address",
-        "Shipping Address",
-        "Customer GST/PAN",
-        "Customer State",
-        "HSN Code",
-        "Trips",
-        "Metal Type",
-        "TON",
-        "Rate",
-        "Amount (TON x Rate)",
-        "CGST (2.5%)",
-        "SGST (2.5%)",
-        "IGST (5%)",
-        "Line Total",
-        "Invoice Round Off",
-        "Invoice Grand Total",
-        "Remark (Disp Date - Ch No - Veh No)",
-        "Source File",
-    ]
-    existing_pref = [c for c in preferred_order if c in df.columns]
+    existing_pref = [c for c in MASTER_COLUMNS if c in df.columns]
     remaining = [c for c in df.columns if c not in existing_pref]
     return df[existing_pref + remaining]
 
 
-def load_existing_master_excel(excel_file) -> pd.DataFrame:
+def load_existing_master_excel(excel_file) -> Tuple[pd.DataFrame, pd.DataFrame]:
     raw_bytes = excel_file.getvalue()
     xls = pd.ExcelFile(io.BytesIO(raw_bytes))
     if "Master_Invoice_Data" not in xls.sheet_names:
@@ -559,7 +593,21 @@ def load_existing_master_excel(excel_file) -> pd.DataFrame:
     ]
     if drop_cols:
         df = df.drop(columns=drop_cols)
-    return reorder_columns(df)
+    master_df = reorder_columns(df)
+
+    # Also restore any previously extracted skipped/mismatched invoice details from Missing_Invoices sheet
+    skipped_df = pd.DataFrame(columns=MISSING_COLUMNS)
+    if "Missing_Invoices" in xls.sheet_names:
+        miss_df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name="Missing_Invoices")
+        if "Source File" in miss_df.columns:
+            valid_skipped = miss_df[miss_df["Source File"].notna() & (miss_df["Source File"].astype(str).str.strip() != "")]
+            if not valid_skipped.empty:
+                for col in MISSING_COLUMNS:
+                    if col not in valid_skipped.columns:
+                        valid_skipped[col] = None
+                skipped_df = valid_skipped[MISSING_COLUMNS].reset_index(drop=True)
+
+    return master_df, skipped_df
 
 
 def sort_by_bill_no(df: pd.DataFrame) -> pd.DataFrame:
@@ -569,6 +617,35 @@ def sort_by_bill_no(df: pd.DataFrame) -> pd.DataFrame:
     return df.assign(_sort_key=sort_keys).sort_values(
         by="_sort_key", ascending=True, kind="mergesort"
     ).drop(columns=["_sort_key"]).reset_index(drop=True)
+
+
+def build_skipped_rows(fname: str, invoice_rows: List[dict]) -> List[dict]:
+    """Converts skipped/duplicate PDF rows into Missing_Invoices rows with ALL extracted invoice details."""
+    printed_bill = str(invoice_rows[0]["Bill No"]).strip()
+    fn_bill_num = extract_filename_bill_int(fname)
+    printed_bill_num = extract_bill_number_int(printed_bill)
+
+    if fn_bill_num is not None:
+        expected_bill_str = f"{fn_bill_num:02d}"
+    else:
+        expected_bill_str = printed_bill
+
+    if fn_bill_num is not None and printed_bill_num is not None and fn_bill_num != printed_bill_num:
+        status_msg = f"PDF Uploaded - Wrong Bill No inside PDF (Printed: {printed_bill})"
+    else:
+        status_msg = f"Duplicate PDF Skipped (Printed: {printed_bill})"
+
+    out_rows = []
+    for row in invoice_rows:
+        out = {
+            "Missing / Expected Bill No": expected_bill_str,
+            "Status": status_msg,
+            "PDF Printed Bill No": printed_bill,
+        }
+        for col in MISSING_COLUMNS[3:]:
+            out[col] = row.get(col, None)
+        out_rows.append(out)
+    return out_rows
 
 
 def process_pdf_batch(
@@ -585,6 +662,7 @@ def process_pdf_batch(
         existing_bills = set(st.session_state.master_df["Bill No"].astype(str).str.strip())
 
     new_rows = []
+    new_skipped_rows = []
     added_bills_count = 0
     skipped_files = []
     error_files = []
@@ -620,6 +698,7 @@ def process_pdf_batch(
         bill_no_str = str(invoice_rows[0]["Bill No"]).strip()
         if bill_no_str in existing_bills and not overwrite_duplicates:
             skipped_files.append(f"{fname} (Bill No: {bill_no_str})")
+            new_skipped_rows.extend(build_skipped_rows(fname, invoice_rows))
         else:
             if bill_no_str in existing_bills and overwrite_duplicates:
                 st.session_state.master_df = st.session_state.master_df[
@@ -636,12 +715,37 @@ def process_pdf_batch(
         )
         st.session_state.master_df = reorder_columns(sort_by_bill_no(st.session_state.master_df))
 
+        # Remove any resolved bill numbers from skipped_df
+        if not st.session_state.skipped_df.empty:
+            added_nums = set(
+                st.session_state.master_df["Bill No"].apply(extract_bill_number_int).dropna().astype(int).tolist()
+            )
+            st.session_state.skipped_df = st.session_state.skipped_df[
+                ~st.session_state.skipped_df["Missing / Expected Bill No"]
+                .apply(extract_bill_number_int)
+                .isin(added_nums)
+            ].reset_index(drop=True)
+
         st.success(
             f"✅ {added_bills_count} naye invoice ({len(new_rows)} metal-wise rows) turant add ho gaye!"
         )
 
+    if new_skipped_rows:
+        new_skip_df = pd.DataFrame(new_skipped_rows)
+        if not st.session_state.skipped_df.empty:
+            existing_sources = set(new_skip_df["Source File"].astype(str).tolist())
+            st.session_state.skipped_df = st.session_state.skipped_df[
+                ~st.session_state.skipped_df["Source File"].astype(str).isin(existing_sources)
+            ]
+        st.session_state.skipped_df = pd.concat(
+            [st.session_state.skipped_df, new_skip_df], ignore_index=True
+        )[MISSING_COLUMNS]
+
     if skipped_files:
-        st.info("⏭️ Duplicate invoices skip kiye gaye: " + ", ".join(skipped_files))
+        st.info(
+            "⏭️ Ye duplicate/mismatch invoices `Missing_Invoices` sheet me full details ke saath save kiye gaye hain: "
+            + ", ".join(skipped_files)
+        )
 
     if error_files:
         with st.expander(f"⚠️ {len(error_files)} files me issue aaya (click karke dekhein)"):
@@ -649,29 +753,51 @@ def process_pdf_batch(
                 st.write(err)
 
 
-def find_missing_invoices(master_df: pd.DataFrame) -> pd.DataFrame:
+def find_missing_invoices(master_df: pd.DataFrame, skipped_df: pd.DataFrame) -> pd.DataFrame:
     if master_df.empty or "Bill No" not in master_df.columns:
-        return pd.DataFrame(columns=["Missing Bill No", "Status"])
+        return pd.DataFrame(columns=MISSING_COLUMNS)
 
     valid_nums = [
         n for n in master_df["Bill No"].apply(extract_bill_number_int).dropna().astype(int).unique().tolist()
     ]
     if not valid_nums:
-        return pd.DataFrame(columns=["Missing Bill No", "Status"])
+        return pd.DataFrame(columns=MISSING_COLUMNS)
 
     min_bill = min(valid_nums)
     max_bill = max(valid_nums)
     existing_set = set(valid_nums)
 
     start_num = 1 if min_bill > 1 else min_bill
-    missing = [num for num in range(start_num, max_bill + 1) if num not in existing_set]
+    missing_nums = [num for num in range(start_num, max_bill + 1) if num not in existing_set]
 
-    return pd.DataFrame(
-        {
-            "Missing Bill No": [f"{m:02d}" for m in missing],
-            "Status": ["Missing / Not Uploaded" for _ in missing],
-        }
-    )
+    # Map skipped_df rows by expected numeric bill number
+    skipped_by_num: Dict[int, List[dict]] = {}
+    unmatched_skipped: List[dict] = []
+    if not skipped_df.empty:
+        for _, r in skipped_df.iterrows():
+            row_dict = r.to_dict()
+            exp_num = extract_bill_number_int(row_dict.get("Missing / Expected Bill No", ""))
+            if exp_num is not None and exp_num in missing_nums:
+                skipped_by_num.setdefault(exp_num, []).append(row_dict)
+            elif exp_num is None or exp_num not in existing_set:
+                unmatched_skipped.append(row_dict)
+
+    final_rows = []
+    for m in missing_nums:
+        if m in skipped_by_num:
+            final_rows.extend(skipped_by_num[m])
+        else:
+            blank_row = {col: None for col in MISSING_COLUMNS}
+            blank_row["Missing / Expected Bill No"] = f"{m:02d}"
+            blank_row["Status"] = "PDF Not Uploaded"
+            final_rows.append(blank_row)
+
+    final_rows.extend(unmatched_skipped)
+
+    if not final_rows:
+        return pd.DataFrame(columns=MISSING_COLUMNS)
+
+    return pd.DataFrame(final_rows)[MISSING_COLUMNS]
 
 
 @st.cache_data(show_spinner=False)
@@ -692,7 +818,8 @@ def generate_excel_bytes(
         header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
         header_font = Font(color="FFFFFF", bold=True, size=11)
         company_bg = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
-        alert_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
+        not_uploaded_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
+        mismatch_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
 
         # --- Style Master_Invoice_Data ---
         ws = wb["Master_Invoice_Data"]
@@ -746,7 +873,7 @@ def generate_excel_bytes(
             else:
                 ws.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 4, 38)
 
-        # --- Style Missing_Invoices ---
+        # --- Style Missing_Invoices (with full extracted details) ---
         ws_miss = wb["Missing_Invoices"]
         ws_miss.freeze_panes = "A2"
         ws_miss.auto_filter.ref = ws_miss.dimensions
@@ -754,15 +881,29 @@ def generate_excel_bytes(
             cell.fill = header_fill
             cell.font = header_font
             cell.alignment = Alignment(horizontal="center", vertical="center")
-        for col_idx, col_cells in enumerate(ws_miss.columns, start=1):
-            max_len = 0
-            for cell in col_cells:
+
+        miss_num_cols = max(len(missing_df.columns), 1)
+        for row_idx in range(2, ws_miss.max_row + 1):
+            status_val = str(ws_miss.cell(row=row_idx, column=2).value or "")
+            row_fill = not_uploaded_fill if "Not Uploaded" in status_val else mismatch_fill
+            for col_idx in range(1, miss_num_cols + 1):
+                ws_miss.cell(row=row_idx, column=col_idx).fill = row_fill
+
+        for col_idx in range(1, miss_num_cols + 1):
+            header_val = str(ws_miss.cell(row=1, column=col_idx).value or "")
+            max_len = len(header_val)
+            for row_idx in range(2, ws_miss.max_row + 1):
+                cell = ws_miss.cell(row=row_idx, column=col_idx)
                 val = str(cell.value) if cell.value is not None else ""
                 if len(val) > max_len:
                     max_len = len(val)
-                if cell.row > 1:
-                    cell.fill = alert_fill
-            ws_miss.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 4, 38)
+                if "Remark" in header_val:
+                    cell.alignment = Alignment(wrap_text=True, vertical="top")
+
+            if "Remark" in header_val:
+                ws_miss.column_dimensions[get_column_letter(col_idx)].width = 50
+            else:
+                ws_miss.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 4, 38)
 
     return output.getvalue()
 
@@ -772,6 +913,8 @@ def generate_excel_bytes(
 # ==========================================
 if "master_df" not in st.session_state:
     st.session_state.master_df = pd.DataFrame()
+if "skipped_df" not in st.session_state:
+    st.session_state.skipped_df = pd.DataFrame(columns=MISSING_COLUMNS)
 
 # ==========================================
 # SIDEBAR: SAIKRUPA TOP HEADER & MASTER EXCEL
@@ -798,7 +941,9 @@ with st.sidebar:
 
     if load_clicked and master_excel is not None:
         try:
-            st.session_state.master_df = load_existing_master_excel(master_excel)
+            loaded_master, loaded_skipped = load_existing_master_excel(master_excel)
+            st.session_state.master_df = loaded_master
+            st.session_state.skipped_df = loaded_skipped
             bill_cnt = st.session_state.master_df["Bill No"].nunique()
             st.success(f"✅ {bill_cnt} purane invoices ({len(st.session_state.master_df)} rows) load ho gaye!")
         except Exception as e:
@@ -809,6 +954,7 @@ with st.sidebar:
 
     if st.button("🗑️ Clear Current Session Data", use_container_width=True):
         st.session_state.master_df = pd.DataFrame()
+        st.session_state.skipped_df = pd.DataFrame(columns=MISSING_COLUMNS)
         st.rerun()
 
 # ==========================================
@@ -870,10 +1016,12 @@ with upload_tab2:
 if not st.session_state.master_df.empty:
     st.divider()
 
-    missing_df = find_missing_invoices(st.session_state.master_df)
+    missing_df = find_missing_invoices(st.session_state.master_df, st.session_state.skipped_df)
     if not missing_df.empty:
-        missing_list = ", ".join(missing_df["Missing Bill No"].tolist())
-        st.warning(f"⚠️ **Missing Invoice Notification:** Ye Bill Numbers sequence me missing hain: **{missing_list}**")
+        unique_missing = missing_df["Missing / Expected Bill No"].dropna().astype(str).unique().tolist()
+        st.warning(
+            f"⚠️ **Missing / Mismatch Invoice Notification:** Ye Bill Numbers sequence me missing/mismatched hain: **{', '.join(unique_missing)}** (Full details `Missing Invoices` tab & Excel sheet me hain)"
+        )
     else:
         st.success("✅ Koi bhi invoice number sequence me missing nahi hai!")
 
@@ -888,7 +1036,7 @@ if not st.session_state.master_df.empty:
     col3.metric("Total TON", f"{total_ton:,.2f}")
     col4.metric("Grand Total (₹)", f"₹ {grand_total:,.2f}")
 
-    tab1, tab2 = st.tabs(["📊 Master Invoice Data (Metal-Wise)", "⚠️ Missing Invoices"])
+    tab1, tab2 = st.tabs(["📊 Master Invoice Data (Metal-Wise)", "⚠️ Missing Invoices (With Full Details)"])
 
     with tab1:
         st.markdown(
