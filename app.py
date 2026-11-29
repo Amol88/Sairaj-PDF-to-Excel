@@ -27,7 +27,7 @@ st.set_page_config(
 
 st.title("⚡ Building Material Invoice PDF to Excel Extractor")
 st.caption(
-    "Top Header (Saikrupa Details) • 1 Row = 1 Metal Type per Bill • Combined Remark • Google Drive Fast Import"
+    "Top Header (Saikrupa Details) • Single Bill No Column • 1 Row = 1 Metal Type • Combined Remark • Google Drive Fast Import"
 )
 
 # ==========================================
@@ -362,7 +362,6 @@ def parse_pdf_invoice(
     # 8. Calculate Invoice Totals & Build Metal-Wise Rows
     is_maharashtra = customer_state.lower() == "maharashtra"
     fy = get_financial_year(invoice_date)
-    bill_num_int = extract_bill_number_int(bill_no)
     bill_no_clean = str(bill_no).strip()
 
     inv_gross = round(
@@ -387,7 +386,6 @@ def parse_pdf_invoice(
             {
                 "Financial Year": fy,
                 "Bill No": bill_no_clean,
-                "Bill No (Num)": bill_num_int,
                 "Invoice Date": invoice_date,
                 "Bill To Name": bill_to_name,
                 "Bill To Address": bill_to_address,
@@ -432,7 +430,6 @@ def parse_pdf_invoice(
             {
                 "Financial Year": fy,
                 "Bill No": bill_no_clean,
-                "Bill No (Num)": bill_num_int,
                 "Invoice Date": invoice_date,
                 "Bill To Name": bill_to_name,
                 "Bill To Address": bill_to_address,
@@ -526,11 +523,23 @@ def load_existing_master_excel(excel_file) -> pd.DataFrame:
             break
 
     df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name="Master_Invoice_Data", header=header_row)
-    # Drop old company columns if loading from an older export
-    drop_cols = [c for c in ["Company Name", "Company GSTIN", "Company PAN", "Company Details"] if c in df.columns]
+    drop_cols = [
+        c
+        for c in ["Bill No (Num)", "Company Name", "Company GSTIN", "Company PAN", "Company Details"]
+        if c in df.columns
+    ]
     if drop_cols:
         df = df.drop(columns=drop_cols)
     return df
+
+
+def sort_by_bill_no(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty or "Bill No" not in df.columns:
+        return df
+    sort_keys = df["Bill No"].apply(lambda x: extract_bill_number_int(x) or 0)
+    return df.assign(_sort_key=sort_keys).sort_values(
+        by="_sort_key", ascending=True, kind="mergesort"
+    ).drop(columns=["_sort_key"]).reset_index(drop=True)
 
 
 def process_pdf_batch(
@@ -596,10 +605,7 @@ def process_pdf_batch(
         st.session_state.master_df = pd.concat(
             [st.session_state.master_df, new_df], ignore_index=True
         )
-        if "Bill No (Num)" in st.session_state.master_df.columns:
-            st.session_state.master_df = st.session_state.master_df.sort_values(
-                by="Bill No (Num)", ascending=True, kind="mergesort"
-            ).reset_index(drop=True)
+        st.session_state.master_df = sort_by_bill_no(st.session_state.master_df)
 
         st.success(
             f"✅ {added_bills_count} naye invoice ({len(new_rows)} metal-wise rows) turant add ho gaye!"
@@ -615,10 +621,12 @@ def process_pdf_batch(
 
 
 def find_missing_invoices(master_df: pd.DataFrame) -> pd.DataFrame:
-    if master_df.empty or "Bill No (Num)" not in master_df.columns:
+    if master_df.empty or "Bill No" not in master_df.columns:
         return pd.DataFrame(columns=["Missing Bill No", "Status"])
 
-    valid_nums = master_df["Bill No (Num)"].dropna().astype(int).unique().tolist()
+    valid_nums = [
+        n for n in master_df["Bill No"].apply(extract_bill_number_int).dropna().astype(int).unique().tolist()
+    ]
     if not valid_nums:
         return pd.DataFrame(columns=["Missing Bill No", "Status"])
 
@@ -690,7 +698,7 @@ def generate_excel_bytes(
         # Row 4: Blank spacing row
         ws.row_dimensions[4].height = 10
 
-        # Freeze panes below Row 5 (table header) & set AutoFilter on Row 5 onwards
+        # Freeze panes below Row 5 & set AutoFilter on Row 5 onwards
         ws.freeze_panes = "A6"
         ws.auto_filter.ref = f"A5:{last_col_letter}{5 + len(master_df)}"
 
