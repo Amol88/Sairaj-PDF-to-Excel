@@ -27,7 +27,7 @@ st.set_page_config(
 
 st.title("⚡ Building Material Invoice PDF to Excel Extractor")
 st.caption(
-    "Top Header (Saikrupa Details) • Single Bill No Column • 1 Row = 1 Metal Type • Combined Remark • Google Drive Fast Import"
+    "Top Header (Saikrupa Details) • Single Bill No Column • 1 Row = 1 Metal Type • Remark After Grand Total • Google Drive Fast Import"
 )
 
 # ==========================================
@@ -35,7 +35,7 @@ st.caption(
 # ==========================================
 DATE_PAT = r"(?:\d{1,2}[-/\.](?:[A-Za-z]{3,9}|\d{1,2})[-/\.]\d{2,4})"
 NUM_PAT = r"\d+(?:,\d+)*(?:\.\d+)?"
-VEH_PAT = r"(?:[A-Z]{2}\s*-?\s*\d{1,2}\s*-?\s*[A-Z]{1,3}\s*-?\s*\d{1,4}|[A-Z]{2,3}\s*-?\s*\d{3,4})"
+VEH_PAT = r"\b(?:[A-Z]{2}\s*-?\s*\d{1,2}\s*-?\s*[A-Z]{1,3}\s*-?\s*\d{1,4}|[A-Z]{2,3}\s*-?\s*\d{3,4})\b"
 
 
 def parse_date_ddmmyyyy(raw: str) -> str:
@@ -215,7 +215,7 @@ def parse_pdf_invoice(
             hsn_code = m_hsn.group(1).strip()
             break
 
-    # 5. Extract Page 1 Table Rows
+    # 5. Extract Page 1 Table Rows (handles Date+Veh, Date+Ch+Veh, Date+Veh+Ch, or Summary)
     tbl_start = None
     tbl_end = None
     for idx, line in enumerate(p1_lines):
@@ -243,70 +243,69 @@ def parse_pdf_invoice(
             if not s or re.search(r"VEHIC|CH\.?\s*NO|METAL\s+TON", s, re.IGNORECASE):
                 continue
 
-            m_full = re.match(
-                rf"^(?:\d+\s{{2,}})?({DATE_PAT})\s+({VEH_PAT})\s+(?:(\d+[A-Za-z0-9/\-]*)(?!\s*MM\b)\s+)?(.+?)\s+({NUM_PAT})\s+({NUM_PAT})\s+({NUM_PAT})$",
-                s,
-                re.IGNORECASE,
-            )
-            if m_full:
-                d_date, veh, challan, metal, ton, rate, _ = m_full.groups()
-                metal_norm = normalize_metal(metal)
-                summary_rates[metal_norm] = to_float(rate)
-                p1_dispatch_rows.append(
-                    {
-                        "dispatch_date": parse_date_ddmmyyyy(d_date),
-                        "challan_no": (challan or "").strip(),
-                        "vehicle_no": re.sub(r"\s+", " ", veh.strip().upper()),
-                        "metal_type": metal_norm,
-                        "ton": to_float(ton),
-                        "rate": to_float(rate),
-                    }
-                )
-                continue
-
-            m_full_rev = re.match(
-                rf"^(?:\d+\s{{2,}})?({VEH_PAT})\s+({DATE_PAT})\s+(?:(\d+[A-Za-z0-9/\-]*)(?!\s*MM\b)\s+)?(.+?)\s+({NUM_PAT})\s+({NUM_PAT})\s+({NUM_PAT})$",
-                s,
-                re.IGNORECASE,
-            )
-            if m_full_rev:
-                veh, d_date, challan, metal, ton, rate, _ = m_full_rev.groups()
-                metal_norm = normalize_metal(metal)
-                summary_rates[metal_norm] = to_float(rate)
-                p1_dispatch_rows.append(
-                    {
-                        "dispatch_date": parse_date_ddmmyyyy(d_date),
-                        "challan_no": (challan or "").strip(),
-                        "vehicle_no": re.sub(r"\s+", " ", veh.strip().upper()),
-                        "metal_type": metal_norm,
-                        "ton": to_float(ton),
-                        "rate": to_float(rate),
-                    }
-                )
-                continue
-
-            m_sum = re.match(
+            m_tail = re.match(
                 rf"^(.+?)\s+({NUM_PAT})\s+({NUM_PAT})\s+({NUM_PAT})$",
                 s,
-                re.IGNORECASE,
             )
-            if m_sum:
-                metal, ton, rate, _ = m_sum.groups()
-                metal = re.sub(r"^\d+\s{2,}", "", metal).strip()
-                metal_norm = normalize_metal(metal)
-                summary_rates[metal_norm] = to_float(rate)
+            if not m_tail:
+                continue
+
+            left_str, ton_s, rate_s, _ = m_tail.groups()
+            left_work = left_str.strip()
+
+            d_date = ""
+            m_dt = re.search(DATE_PAT, left_work)
+            if m_dt:
+                d_date = parse_date_ddmmyyyy(m_dt.group(0))
+                left_work = (left_work[: m_dt.start()] + "  " + left_work[m_dt.end() :]).strip()
+
+            veh_no = ""
+            m_vh = re.search(VEH_PAT, left_work, re.IGNORECASE)
+            if m_vh:
+                veh_no = re.sub(r"\s+", " ", m_vh.group(0).strip().upper())
+                left_work = (left_work[: m_vh.start()] + "  " + left_work[m_vh.end() :]).strip()
+
+            if d_date or veh_no:
+                challan_no = ""
+                m_ch = re.match(
+                    r"^(\d+[A-Za-z0-9/\-]*)(?!\s*MM\b)\s+(.+)$",
+                    left_work,
+                    re.IGNORECASE,
+                )
+                if m_ch:
+                    challan_no = m_ch.group(1).strip()
+                    metal_raw = m_ch.group(2).strip()
+                else:
+                    metal_raw = left_work
+
+                metal_norm = normalize_metal(metal_raw)
+                summary_rates[metal_norm] = to_float(rate_s)
+                p1_dispatch_rows.append(
+                    {
+                        "dispatch_date": d_date,
+                        "challan_no": challan_no,
+                        "vehicle_no": veh_no,
+                        "metal_type": metal_norm,
+                        "ton": to_float(ton_s),
+                        "rate": to_float(rate_s),
+                    }
+                )
+            else:
+                metal_raw = re.sub(r"^\d+\s{2,}", "", left_work).strip()
+                metal_norm = normalize_metal(metal_raw)
+                summary_rates[metal_norm] = to_float(rate_s)
                 p1_summary_rows.append(
                     {
                         "dispatch_date": invoice_date,
                         "challan_no": "",
                         "vehicle_no": "",
                         "metal_type": metal_norm,
-                        "ton": to_float(ton),
-                        "rate": to_float(rate),
+                        "ton": to_float(ton_s),
+                        "rate": to_float(rate_s),
                     }
                 )
 
-    # 6. Extract Page 2+ Challan / Dispatch Table
+    # 6. Extract Page 2+ Challan / Dispatch Table (if present)
     p2_dispatch_rows: List[dict] = []
     for page in reader.pages[1:]:
         p_text = page.extract_text(extraction_mode="layout") or ""
@@ -393,7 +392,6 @@ def parse_pdf_invoice(
                 "Customer GST/PAN": customer_gst_pan,
                 "Customer State": customer_state,
                 "HSN Code": hsn_code,
-                "Remark (Disp Date - Ch No - Veh No)": "",
                 "Trips": 0,
                 "Metal Type": "",
                 "TON": 0.0,
@@ -405,6 +403,7 @@ def parse_pdf_invoice(
                 "Line Total": 0.0,
                 "Invoice Round Off": 0.0,
                 "Invoice Grand Total": 0.0,
+                "Remark (Disp Date - Ch No - Veh No)": "",
                 "Source File": source_filename,
             }
         )
@@ -437,7 +436,6 @@ def parse_pdf_invoice(
                 "Customer GST/PAN": customer_gst_pan,
                 "Customer State": customer_state,
                 "HSN Code": hsn_code,
-                "Remark (Disp Date - Ch No - Veh No)": " | ".join(g["remarks"]),
                 "Trips": g["trips"],
                 "Metal Type": g["metal_type"],
                 "TON": m_ton,
@@ -449,6 +447,7 @@ def parse_pdf_invoice(
                 "Line Total": line_total,
                 "Invoice Round Off": inv_round_off if idx == 0 else None,
                 "Invoice Grand Total": inv_grand_total if idx == 0 else None,
+                "Remark (Disp Date - Ch No - Veh No)": " | ".join(g["remarks"]),
                 "Source File": source_filename,
             }
         )
@@ -507,8 +506,38 @@ def extract_pdfs_from_uploads(uploaded_files) -> List[Tuple[str, bytes]]:
     return pdf_list
 
 
+def reorder_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensures Remark column always stays right after Invoice Grand Total."""
+    preferred_order = [
+        "Financial Year",
+        "Bill No",
+        "Invoice Date",
+        "Bill To Name",
+        "Bill To Address",
+        "Shipping Address",
+        "Customer GST/PAN",
+        "Customer State",
+        "HSN Code",
+        "Trips",
+        "Metal Type",
+        "TON",
+        "Rate",
+        "Amount (TON x Rate)",
+        "CGST (2.5%)",
+        "SGST (2.5%)",
+        "IGST (5%)",
+        "Line Total",
+        "Invoice Round Off",
+        "Invoice Grand Total",
+        "Remark (Disp Date - Ch No - Veh No)",
+        "Source File",
+    ]
+    existing_pref = [c for c in preferred_order if c in df.columns]
+    remaining = [c for c in df.columns if c not in existing_pref]
+    return df[existing_pref + remaining]
+
+
 def load_existing_master_excel(excel_file) -> pd.DataFrame:
-    """Auto-detects header row (works for both top-header and standard Excel files)."""
     raw_bytes = excel_file.getvalue()
     xls = pd.ExcelFile(io.BytesIO(raw_bytes))
     if "Master_Invoice_Data" not in xls.sheet_names:
@@ -530,7 +559,7 @@ def load_existing_master_excel(excel_file) -> pd.DataFrame:
     ]
     if drop_cols:
         df = df.drop(columns=drop_cols)
-    return df
+    return reorder_columns(df)
 
 
 def sort_by_bill_no(df: pd.DataFrame) -> pd.DataFrame:
@@ -605,7 +634,7 @@ def process_pdf_batch(
         st.session_state.master_df = pd.concat(
             [st.session_state.master_df, new_df], ignore_index=True
         )
-        st.session_state.master_df = sort_by_bill_no(st.session_state.master_df)
+        st.session_state.master_df = reorder_columns(sort_by_bill_no(st.session_state.master_df))
 
         st.success(
             f"✅ {added_bills_count} naye invoice ({len(new_rows)} metal-wise rows) turant add ho gaye!"
@@ -656,7 +685,6 @@ def generate_excel_bytes(
 ) -> bytes:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        # Leave Rows 1-3 for Saikrupa Details and Row 4 blank; Table starts at Row 5 (startrow=4)
         master_df.to_excel(writer, sheet_name="Master_Invoice_Data", index=False, startrow=4)
         missing_df.to_excel(writer, sheet_name="Missing_Invoices", index=False)
 
@@ -671,7 +699,6 @@ def generate_excel_bytes(
         num_cols = max(len(master_df.columns), 1)
         last_col_letter = get_column_letter(num_cols)
 
-        # Row 1: Saikrupa Name
         ws.merge_cells(f"A1:{last_col_letter}1")
         ws["A1"] = company_name
         ws["A1"].font = Font(name="Calibri", size=14, bold=True, color="1F4E78")
@@ -679,7 +706,6 @@ def generate_excel_bytes(
         ws["A1"].fill = company_bg
         ws.row_dimensions[1].height = 24
 
-        # Row 2: Address
         ws.merge_cells(f"A2:{last_col_letter}2")
         ws["A2"] = f"Address: {company_address}"
         ws["A2"].font = Font(name="Calibri", size=11, bold=False, color="000000")
@@ -687,7 +713,6 @@ def generate_excel_bytes(
         ws["A2"].fill = company_bg
         ws.row_dimensions[2].height = 20
 
-        # Row 3: GST & PAN No
         ws.merge_cells(f"A3:{last_col_letter}3")
         ws["A3"] = f"GSTIN: {company_gstin}   |   PAN: {company_pan}"
         ws["A3"].font = Font(name="Calibri", size=11, bold=True, color="000000")
@@ -695,20 +720,16 @@ def generate_excel_bytes(
         ws["A3"].fill = company_bg
         ws.row_dimensions[3].height = 20
 
-        # Row 4: Blank spacing row
         ws.row_dimensions[4].height = 10
 
-        # Freeze panes below Row 5 & set AutoFilter on Row 5 onwards
         ws.freeze_panes = "A6"
         ws.auto_filter.ref = f"A5:{last_col_letter}{5 + len(master_df)}"
 
-        # Style Table Header (Row 5)
         for cell in ws[5]:
             cell.fill = header_fill
             cell.font = header_font
             cell.alignment = Alignment(horizontal="center", vertical="center")
 
-        # Auto-fit columns based on Row 5 onwards
         for col_idx in range(1, num_cols + 1):
             header_val = str(ws.cell(row=5, column=col_idx).value or "")
             max_len = len(header_val)
