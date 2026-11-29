@@ -18,26 +18,39 @@ import streamlit as st
 
 st.set_page_config(page_title="Invoice PDF to Excel Extractor (Turbo)", page_icon="⚡", layout="wide")
 st.title("⚡ Building Material Invoice PDF to Excel Extractor")
-st.caption("Accurate Metal-Wise TON & Total • Clear Invoice Separation • PDF Auto-Check • Google Drive Fast Import")
+st.caption("Formula-Based Excel • Merged Same-Bill Cells • Metal-Wise TON & GST • Google Drive Fast Import")
 
 DATE_PAT = r"(?:\d{1,2}[-/\.](?:[A-Za-z]{3,9}|\d{1,2})[-/\.]\d{2,4})"
 NUM_PAT = r"\d+(?:,\d+)*(?:\.\d+)?"
 
 MASTER_COLUMNS = [
-    "Financial Year", "Bill No", "Invoice Date", "Bill To Name", "Bill To Address",
-    "Shipping Address", "Customer GST/PAN", "Customer State", "HSN Code", "Trips",
-    "Metal Type", "TON", "Rate", "Amount (TON x Rate)", "CGST (2.5%)", "SGST (2.5%)",
-    "IGST (5%)", "Line Total", "Invoice Round Off", "Invoice Grand Total",
-    "PDF Printed Total", "Check Status", "Remark (Disp Date - Ch No - Veh No)", "Source File",
+    "Invoice Date", "Bill No", "Bill To Name", "Bill To Address",
+    "Shipping Address", "Customer GST/PAN", "Customer State", "HSN Code",
+    "Trips", "Metal Type", "TON", "Rate", "Amount (TON x Rate)",
+    "Gross Total", "CGST (2.5%)", "SGST (2.5%)", "IGST (5%)",
+    "Invoice Round Off", "Invoice Grand Total", "PDF Printed Total",
+    "Check Status", "Remark (Disp Date - Ch No - Veh No)", "Source File",
 ]
 
 MISSING_COLUMNS = [
     "Missing / Expected Bill No", "Status", "PDF Printed Bill No",
-    "Financial Year", "Invoice Date", "Bill To Name", "Bill To Address",
-    "Shipping Address", "Customer GST/PAN", "Customer State", "HSN Code", "Trips",
-    "Metal Type", "TON", "Rate", "Amount (TON x Rate)", "CGST (2.5%)", "SGST (2.5%)",
-    "IGST (5%)", "Line Total", "Invoice Round Off", "Invoice Grand Total",
-    "PDF Printed Total", "Check Status", "Remark (Disp Date - Ch No - Veh No)", "Source File",
+    "Invoice Date", "Bill To Name", "Bill To Address",
+    "Shipping Address", "Customer GST/PAN", "Customer State", "HSN Code",
+    "Trips", "Metal Type", "TON", "Rate", "Amount (TON x Rate)",
+    "Gross Total", "CGST (2.5%)", "SGST (2.5%)", "IGST (5%)",
+    "Invoice Round Off", "Invoice Grand Total", "PDF Printed Total",
+    "Check Status", "Remark (Disp Date - Ch No - Veh No)", "Source File",
+]
+
+BILL_HEADER_MERGE_COLS = [
+    "Invoice Date", "Bill No", "Bill To Name", "Bill To Address",
+    "Shipping Address", "Customer GST/PAN", "Customer State", "HSN Code",
+]
+
+INVOICE_TOTAL_MERGE_COLS = [
+    "Gross Total", "CGST (2.5%)", "SGST (2.5%)", "IGST (5%)",
+    "Invoice Round Off", "Invoice Grand Total", "PDF Printed Total",
+    "Check Status", "Source File",
 ]
 
 
@@ -81,16 +94,6 @@ def extract_bill_number_int(bill_no: str) -> Optional[int]:
 def extract_filename_bill_int(filename: str) -> Optional[int]:
     m = re.match(r"^\s*(\d+)", str(filename).strip())
     return int(m.group(1)) if m else None
-
-
-def get_financial_year(date_str: str) -> str:
-    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d-%b-%y", "%d-%b-%Y", "%Y-%m-%d"):
-        try:
-            dt = datetime.strptime(str(date_str).strip(), fmt)
-            return f"{dt.year}-{str(dt.year + 1)[-2:]}" if dt.month >= 4 else f"{dt.year - 1}-{str(dt.year)[-2:]}"
-        except ValueError:
-            continue
-    return ""
 
 
 def extract_pdf_printed_total(p1_lines: List[str]) -> Optional[float]:
@@ -196,7 +199,7 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             hsn_code = m_hsn.group(1).strip()
             break
 
-    # 5. Extract Page 1 Table Rows (Column-Safe Split so NO row is skipped!)
+    # 5. Extract Page 1 Table Rows (Column-Safe Split)
     tbl_start, tbl_end = None, None
     for idx, line in enumerate(p1_lines):
         if tbl_start is None and (
@@ -231,7 +234,6 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             if not cols:
                 continue
 
-            # Last column before TON/Rate/Amount is ALWAYS Metal Type
             metal_norm = normalize_metal(cols[-1])
             other_cols = cols[:-1]
             ton_val, rate_val, amt_val = to_float(ton_s), to_float(rate_s), to_float(amt_s)
@@ -268,7 +270,7 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
                     "metal_type": metal_norm, "ton": ton_val, "rate": rate_val, "amount": amt_val,
                 })
 
-    # 6. Extract Page 2+ Challan / Dispatch Table (Column-Safe Split)
+    # 6. Extract Page 2+ Challan / Dispatch Table
     p2_dispatch_rows: List[dict] = []
     for page in reader.pages[1:]:
         p_text = page.extract_text(extraction_mode="layout") or ""
@@ -306,10 +308,9 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
                     "metal_type": metal_norm, "ton": ton_val, "rate": summary_rates.get(metal_norm, 0.0),
                 })
 
-    # 7. Group by (Metal Type, Rate) -> Exact Billing Totals
+    # 7. Group by (Metal Type, Rate)
     grouped = OrderedDict()
     if p1_summary_rows and not p1_dispatch_rows:
-        # 2-Page Invoice: Page 1 Summary has exact billed TON, Rate, Amount
         for s_item in p1_summary_rows:
             key = (s_item["metal_type"], float(s_item["rate"]))
             if key not in grouped:
@@ -328,7 +329,6 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             for k in grouped:
                 grouped[k]["trips"] = 1
     else:
-        # 1-Page Invoice: Sum exact vehicle-wise TON per Metal Type
         for item in (p1_dispatch_rows or p2_dispatch_rows):
             key = (item["metal_type"], float(item["rate"]))
             if key not in grouped:
@@ -339,9 +339,8 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             if parts:
                 grouped[key]["remarks"].append(" - ".join(parts))
 
-    # 8. Calculate Invoice Totals & Compare with PDF Printed Total
+    # 8. Calculate Invoice Totals (GST charged on Invoice's Total Amount)
     is_maharashtra = customer_state.lower() == "maharashtra"
-    fy = get_financial_year(invoice_date)
     bill_no_clean = str(bill_no).strip()
 
     inv_gross = round(sum(round(round(g["ton"], 2) * round(g["rate"], 2), 2) for g in grouped.values()), 2)
@@ -367,13 +366,13 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
     if not grouped:
         row = {c: None for c in MASTER_COLUMNS}
         row.update({
-            "Financial Year": fy, "Bill No": bill_no_clean, "Invoice Date": invoice_date,
+            "Invoice Date": invoice_date, "Bill No": bill_no_clean,
             "Bill To Name": bill_to_name, "Bill To Address": bill_to_address, "Shipping Address": shipping_address,
             "Customer GST/PAN": customer_gst_pan, "Customer State": customer_state, "HSN Code": hsn_code,
-            "Trips": 0, "TON": 0.0, "Rate": 0.0, "Amount (TON x Rate)": 0.0, "CGST (2.5%)": 0.0,
-            "SGST (2.5%)": 0.0, "IGST (5%)": 0.0, "Line Total": 0.0, "Invoice Round Off": 0.0,
-            "Invoice Grand Total": 0.0, "PDF Printed Total": pdf_printed_total, "Check Status": check_status,
-            "Remark (Disp Date - Ch No - Veh No)": "", "Source File": source_filename,
+            "Trips": 0, "TON": 0.0, "Rate": 0.0, "Amount (TON x Rate)": 0.0,
+            "Gross Total": 0.0, "CGST (2.5%)": 0.0, "SGST (2.5%)": 0.0, "IGST (5%)": 0.0,
+            "Invoice Round Off": 0.0, "Invoice Grand Total": 0.0, "PDF Printed Total": pdf_printed_total,
+            "Check Status": check_status, "Remark (Disp Date - Ch No - Veh No)": "", "Source File": source_filename,
         })
         return [row]
 
@@ -381,19 +380,26 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
         m_ton = round(g["ton"], 2)
         m_rate = round(g["rate"], 2)
         m_amount = round(m_ton * m_rate, 2)
-        if is_maharashtra:
-            cgst, sgst, igst = round(m_amount * 0.025, 2), round(m_amount * 0.025, 2), 0.0
-        else:
-            cgst, sgst, igst = 0.0, 0.0, round(m_amount * 0.05, 2)
-        line_total = round(m_amount + cgst + sgst + igst, 2)
 
         result_rows.append({
-            "Financial Year": fy, "Bill No": bill_no_clean, "Invoice Date": invoice_date,
-            "Bill To Name": bill_to_name, "Bill To Address": bill_to_address, "Shipping Address": shipping_address,
-            "Customer GST/PAN": customer_gst_pan, "Customer State": customer_state, "HSN Code": hsn_code,
-            "Trips": g["trips"], "Metal Type": g["metal_type"], "TON": m_ton, "Rate": m_rate,
-            "Amount (TON x Rate)": m_amount, "CGST (2.5%)": cgst, "SGST (2.5%)": sgst, "IGST (5%)": igst,
-            "Line Total": line_total,
+            "Invoice Date": invoice_date,
+            "Bill No": bill_no_clean,
+            "Bill To Name": bill_to_name,
+            "Bill To Address": bill_to_address,
+            "Shipping Address": shipping_address,
+            "Customer GST/PAN": customer_gst_pan,
+            "Customer State": customer_state,
+            "HSN Code": hsn_code,
+            "Trips": g["trips"],
+            "Metal Type": g["metal_type"],
+            "TON": m_ton,
+            "Rate": m_rate,
+            "Amount (TON x Rate)": m_amount,
+            # Invoice-level totals shown on 1st row (and merged with live formulas in Excel)
+            "Gross Total": inv_gross if idx == 0 else None,
+            "CGST (2.5%)": inv_cgst if idx == 0 else None,
+            "SGST (2.5%)": inv_sgst if idx == 0 else None,
+            "IGST (5%)": inv_igst if idx == 0 else None,
             "Invoice Round Off": inv_round_off if idx == 0 else None,
             "Invoice Grand Total": inv_grand_total if idx == 0 else None,
             "PDF Printed Total": pdf_printed_total if idx == 0 else None,
@@ -444,9 +450,70 @@ def extract_pdfs_from_uploads(uploaded_files) -> List[Tuple[str, bytes]]:
 
 
 def reorder_columns(df: pd.DataFrame) -> pd.DataFrame:
-    existing_pref = [c for c in MASTER_COLUMNS if c in df.columns]
-    remaining = [c for c in df.columns if c not in existing_pref]
-    return df[existing_pref + remaining]
+    for c in MASTER_COLUMNS:
+        if c not in df.columns:
+            df[c] = None
+    return df[MASTER_COLUMNS]
+
+
+def recalculate_invoice_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Recomputes formula-driven columns safely when reloading a merged/formula Excel file."""
+    if df.empty or "Bill No" not in df.columns:
+        return df
+
+    df = df.copy()
+    # Forward-fill merged bill header columns
+    for col in BILL_HEADER_MERGE_COLS + ["Source File"]:
+        if col in df.columns:
+            df[col] = df[col].ffill()
+
+    df["TON"] = pd.to_numeric(df["TON"], errors="coerce").fillna(0.0)
+    df["Rate"] = pd.to_numeric(df["Rate"], errors="coerce").fillna(0.0)
+    df["Amount (TON x Rate)"] = (df["TON"] * df["Rate"]).round(2)
+
+    for col in ["Gross Total", "CGST (2.5%)", "SGST (2.5%)", "IGST (5%)", "Invoice Round Off", "Invoice Grand Total", "Check Status"]:
+        df[col] = None
+
+    # Recompute invoice-level totals per Bill No block
+    bill_series = df["Bill No"].astype(str).str.strip()
+    start_idx = 0
+    n = len(df)
+    while start_idx < n:
+        b = bill_series.iloc[start_idx]
+        end_idx = start_idx
+        while end_idx + 1 < n and bill_series.iloc[end_idx + 1] == b:
+            end_idx += 1
+
+        gross = round(float(df["Amount (TON x Rate)"].iloc[start_idx : end_idx + 1].sum()), 2)
+        state = str(df["Customer State"].iloc[start_idx] or "").strip().lower()
+        if state == "maharashtra":
+            cgst, sgst, igst = round(gross * 0.025, 2), round(gross * 0.025, 2), 0.0
+        else:
+            cgst, sgst, igst = 0.0, 0.0, round(gross * 0.05, 2)
+
+        raw_tot = gross + cgst + sgst + igst
+        grand = float(round(raw_tot))
+        rnd_off = round(grand - raw_tot, 2)
+
+        pdf_tot_val = pd.to_numeric(df["PDF Printed Total"].iloc[start_idx], errors="coerce")
+        if pd.isna(pdf_tot_val):
+            chk = "No PDF Total Found"
+        elif abs(grand - float(pdf_tot_val)) <= 1.0:
+            chk = "✅ Match"
+        else:
+            chk = f"⚠️ Mismatch (Diff: {round(grand - float(pdf_tot_val), 2)})"
+
+        df.at[df.index[start_idx], "Gross Total"] = gross
+        df.at[df.index[start_idx], "CGST (2.5%)"] = cgst
+        df.at[df.index[start_idx], "SGST (2.5%)"] = sgst
+        df.at[df.index[start_idx], "IGST (5%)"] = igst
+        df.at[df.index[start_idx], "Invoice Round Off"] = rnd_off
+        df.at[df.index[start_idx], "Invoice Grand Total"] = grand
+        df.at[df.index[start_idx], "Check Status"] = chk
+
+        start_idx = end_idx + 1
+
+    return df
 
 
 def load_existing_master_excel(excel_file) -> Tuple[pd.DataFrame, pd.DataFrame]:
@@ -463,15 +530,19 @@ def load_existing_master_excel(excel_file) -> Tuple[pd.DataFrame, pd.DataFrame]:
             break
 
     df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name="Master_Invoice_Data", header=header_row)
-    drop_cols = [c for c in ["Bill No (Num)", "Company Name", "Company GSTIN", "Company PAN", "Company Details"] if c in df.columns]
+    drop_cols = [
+        c for c in ["Financial Year", "Bill No (Num)", "Company Name", "Company GSTIN", "Company PAN", "Company Details", "Line Total"]
+        if c in df.columns
+    ]
     if drop_cols:
         df = df.drop(columns=drop_cols)
-    master_df = reorder_columns(df)
+    master_df = recalculate_invoice_columns(reorder_columns(df))
 
     skipped_df = pd.DataFrame(columns=MISSING_COLUMNS)
     if "Missing_Invoices" in xls.sheet_names:
         miss_df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name="Missing_Invoices")
         if "Source File" in miss_df.columns:
+            miss_df["Source File"] = miss_df["Source File"].ffill()
             valid_skipped = miss_df[miss_df["Source File"].notna() & (miss_df["Source File"].astype(str).str.strip() != "")].copy()
             if not valid_skipped.empty:
                 for col in MISSING_COLUMNS:
@@ -616,6 +687,146 @@ def find_missing_invoices(master_df: pd.DataFrame, skipped_df: pd.DataFrame) -> 
     return pd.DataFrame(final_rows)[MISSING_COLUMNS] if final_rows else pd.DataFrame(columns=MISSING_COLUMNS)
 
 
+def apply_formulas_and_merges(
+    ws,
+    header_row: int,
+    data_start_row: int,
+    group_key_col_name: str,
+    merge_header_cols: List[str],
+    merge_total_cols: List[str],
+    apply_zebra: bool = True,
+):
+    """Injects live Excel formulas (Amount, Gross Total, CGST/SGST/IGST, Round Off, Grand Total, Check Status) and merges same-bill cells."""
+    col_map: Dict[str, int] = {}
+    for c_idx in range(1, ws.max_column + 1):
+        hdr = str(ws.cell(row=header_row, column=c_idx).value or "").strip()
+        if hdr:
+            col_map[hdr] = c_idx
+
+    key_col = col_map.get(group_key_col_name)
+    if not key_col or ws.max_row < data_start_row:
+        return
+
+    ton_col = col_map.get("TON")
+    rate_col = col_map.get("Rate")
+    amt_col = col_map.get("Amount (TON x Rate)")
+    gross_col = col_map.get("Gross Total")
+    state_col = col_map.get("Customer State")
+    cgst_col = col_map.get("CGST (2.5%)")
+    sgst_col = col_map.get("SGST (2.5%)")
+    igst_col = col_map.get("IGST (5%)")
+    rnd_col = col_map.get("Invoice Round Off")
+    grand_col = col_map.get("Invoice Grand Total")
+    pdf_tot_col = col_map.get("PDF Printed Total")
+    chk_col = col_map.get("Check Status")
+
+    ton_L = get_column_letter(ton_col) if ton_col else ""
+    rate_L = get_column_letter(rate_col) if rate_col else ""
+    amt_L = get_column_letter(amt_col) if amt_col else ""
+    gross_L = get_column_letter(gross_col) if gross_col else ""
+    state_L = get_column_letter(state_col) if state_col else ""
+    cgst_L = get_column_letter(cgst_col) if cgst_col else ""
+    sgst_L = get_column_letter(sgst_col) if sgst_col else ""
+    igst_L = get_column_letter(igst_col) if igst_col else ""
+    grand_L = get_column_letter(grand_col) if grand_col else ""
+    pdf_L = get_column_letter(pdf_tot_col) if pdf_tot_col else ""
+
+    inv_fill_1 = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
+    inv_fill_2 = PatternFill(start_color="EAF1FB", end_color="EAF1FB", fill_type="solid")
+    mismatch_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+    not_uploaded_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
+
+    thin_side = Side(style="thin", color="D9D9D9")
+    thick_bottom = Side(style="medium", color="1F4E78")
+    normal_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    end_inv_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thick_bottom)
+
+    num_fmt_cols = {
+        c for c in [ton_col, rate_col, amt_col, gross_col, cgst_col, sgst_col, igst_col, rnd_col, grand_col, pdf_tot_col]
+        if c is not None
+    }
+
+    # Group contiguous rows by group_key_col_name (Bill No / Missing Bill No)
+    blocks: List[Tuple[int, int]] = []
+    r = data_start_row
+    while r <= ws.max_row:
+        curr_key = str(ws.cell(row=r, column=key_col).value or "").strip()
+        end_r = r
+        while end_r + 1 <= ws.max_row:
+            next_key = str(ws.cell(row=end_r + 1, column=key_col).value or "").strip()
+            if curr_key and next_key == curr_key:
+                end_r += 1
+            else:
+                break
+        blocks.append((r, end_r))
+        r = end_r + 1
+
+    for block_idx, (s, e) in enumerate(blocks):
+        status_text_col2 = str(ws.cell(row=s, column=2).value or "")
+        is_not_uploaded = (not apply_zebra) and ("Not Uploaded" in status_text_col2)
+
+        if apply_zebra:
+            block_fill = inv_fill_2 if (block_idx % 2 == 1) else inv_fill_1
+        else:
+            block_fill = not_uploaded_fill if is_not_uploaded else mismatch_fill
+
+        # 1. Per-row formulas & styling
+        for row_idx in range(s, e + 1):
+            if not is_not_uploaded and ton_col and rate_col and amt_col:
+                ws.cell(row=row_idx, column=amt_col).value = f"=ROUND({ton_L}{row_idx}*{rate_L}{row_idx},2)"
+
+            row_border = end_inv_border if row_idx == e else normal_border
+            for c_idx in range(1, ws.max_column + 1):
+                cell = ws.cell(row=row_idx, column=c_idx)
+                cell.fill = block_fill
+                cell.border = row_border
+                if c_idx in num_fmt_cols:
+                    cell.number_format = "#,##0.00"
+
+        # 2. Invoice-level formulas (placed on top row `s` of the block)
+        if not is_not_uploaded:
+            if gross_col and amt_col:
+                ws.cell(row=s, column=gross_col).value = f"=SUM({amt_L}{s}:{amt_L}{e})"
+            if cgst_col and gross_col and state_col:
+                ws.cell(row=s, column=cgst_col).value = f'=IF(LOWER(TRIM({state_L}{s}))="maharashtra",ROUND({gross_L}{s}*0.025,2),0)'
+            if sgst_col and gross_col and state_col:
+                ws.cell(row=s, column=sgst_col).value = f'=IF(LOWER(TRIM({state_L}{s}))="maharashtra",ROUND({gross_L}{s}*0.025,2),0)'
+            if igst_col and gross_col and state_col:
+                ws.cell(row=s, column=igst_col).value = f'=IF(LOWER(TRIM({state_L}{s}))="maharashtra",0,ROUND({gross_L}{s}*0.05,2))'
+            if grand_col and gross_col and cgst_col and sgst_col and igst_col:
+                ws.cell(row=s, column=grand_col).value = f"=ROUND({gross_L}{s}+{cgst_L}{s}+{sgst_L}{s}+{igst_L}{s},0)"
+            if rnd_col and grand_col and gross_col and cgst_col and sgst_col and igst_col:
+                ws.cell(row=s, column=rnd_col).value = f"=ROUND({grand_L}{s}-({gross_L}{s}+{cgst_L}{s}+{sgst_L}{s}+{igst_L}{s}),2)"
+            if chk_col and grand_col and pdf_tot_col:
+                old_chk = str(ws.cell(row=s, column=chk_col).value or "")
+                ws.cell(row=s, column=chk_col).value = (
+                    f'=IF({pdf_L}{s}="","No PDF Total Found",'
+                    f'IF(ABS({grand_L}{s}-{pdf_L}{s})<=1,"✅ Match",'
+                    f'"⚠️ Mismatch (Diff: "&ROUND({grand_L}{s}-{pdf_L}{s},2)&")"))'
+                )
+                if apply_zebra and "Mismatch" in old_chk:
+                    for row_idx in range(s, e + 1):
+                        ws.cell(row=row_idx, column=chk_col).fill = mismatch_fill
+
+        # 3. Merge repeated Bill Header & Invoice Total columns when bill spans multiple rows
+        if e > s:
+            for col_name in merge_header_cols:
+                c_idx = col_map.get(col_name)
+                if not c_idx:
+                    continue
+                vals = {str(ws.cell(row=rr, column=c_idx).value or "").strip() for rr in range(s, e + 1)}
+                if len(vals) <= 1:
+                    ws.merge_cells(start_row=s, start_column=c_idx, end_row=e, end_column=c_idx)
+                    ws.cell(row=s, column=c_idx).alignment = Alignment(vertical="center", wrap_text=True)
+
+            for col_name in merge_total_cols:
+                c_idx = col_map.get(col_name)
+                if not c_idx:
+                    continue
+                ws.merge_cells(start_row=s, start_column=c_idx, end_row=e, end_column=c_idx)
+                ws.cell(row=s, column=c_idx).alignment = Alignment(vertical="center", horizontal="right" if c_idx in num_fmt_cols else "center")
+
+
 @st.cache_data(show_spinner=False)
 def generate_excel_bytes(
     master_df: pd.DataFrame,
@@ -634,17 +845,8 @@ def generate_excel_bytes(
         header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
         header_font = Font(color="FFFFFF", bold=True, size=11)
         company_bg = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
-        not_uploaded_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
-        mismatch_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
 
-        # Alternate invoice colors & borders for clear invoice separation
-        inv_fill_1 = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
-        inv_fill_2 = PatternFill(start_color="EAF1FB", end_color="EAF1FB", fill_type="solid")
-        thin_side = Side(style="thin", color="D9D9D9")
-        thick_bottom = Side(style="medium", color="1F4E78")
-        normal_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
-        end_inv_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thick_bottom)
-
+        # --- Style Master_Invoice_Data ---
         ws = wb["Master_Invoice_Data"]
         num_cols = max(len(master_df.columns), 1)
         last_col = get_column_letter(num_cols)
@@ -677,50 +879,33 @@ def generate_excel_bytes(
             cell.fill, cell.font = header_fill, header_font
             cell.alignment = Alignment(horizontal="center", vertical="center")
 
-        # Find Bill No column index dynamically
-        bill_col_idx = 2
-        for c_idx in range(1, num_cols + 1):
-            if str(ws.cell(row=5, column=c_idx).value or "").strip() == "Bill No":
-                bill_col_idx = c_idx
-                break
+        apply_formulas_and_merges(
+            ws=ws,
+            header_row=5,
+            data_start_row=6,
+            group_key_col_name="Bill No",
+            merge_header_cols=BILL_HEADER_MERGE_COLS,
+            merge_total_cols=INVOICE_TOTAL_MERGE_COLS,
+            apply_zebra=True,
+        )
 
-        # Apply alternate shading + thick bottom border at the end of every invoice
-        prev_bill = None
-        use_alt_color = False
-        for row_idx in range(6, ws.max_row + 1):
-            curr_bill = str(ws.cell(row=row_idx, column=bill_col_idx).value or "").strip()
-            next_bill = (
-                str(ws.cell(row=row_idx + 1, column=bill_col_idx).value or "").strip()
-                if row_idx < ws.max_row
-                else None
-            )
-
-            if prev_bill is not None and curr_bill != prev_bill:
-                use_alt_color = not use_alt_color
-            prev_bill = curr_bill
-
-            row_fill = inv_fill_2 if use_alt_color else inv_fill_1
-            is_last_row_of_invoice = (next_bill is None) or (next_bill != curr_bill)
-            row_border = end_inv_border if is_last_row_of_invoice else normal_border
-
-            for col_idx in range(1, num_cols + 1):
-                cell = ws.cell(row=row_idx, column=col_idx)
-                cell.fill = row_fill
-                cell.border = row_border
-
-        # Column widths, wrap text & Mismatch highlight
+        # Column widths & Remark wrap
         for col_idx in range(1, num_cols + 1):
             hdr = str(ws.cell(row=5, column=col_idx).value or "")
             max_len = len(hdr)
             for row_idx in range(6, ws.max_row + 1):
                 cell = ws.cell(row=row_idx, column=col_idx)
                 val = str(cell.value) if cell.value is not None else ""
-                max_len = max(max_len, len(val))
+                if not val.startswith("="):
+                    max_len = max(max_len, len(val))
                 if "Remark" in hdr:
                     cell.alignment = Alignment(wrap_text=True, vertical="top")
-                if hdr == "Check Status" and "Mismatch" in val:
-                    cell.fill = mismatch_fill
-            ws.column_dimensions[get_column_letter(col_idx)].width = 50 if "Remark" in hdr else min(max_len + 4, 38)
+            if "Remark" in hdr:
+                ws.column_dimensions[get_column_letter(col_idx)].width = 50
+            elif hdr in ("Gross Total", "CGST (2.5%)", "SGST (2.5%)", "IGST (5%)", "Invoice Round Off", "Invoice Grand Total", "PDF Printed Total", "Amount (TON x Rate)"):
+                ws.column_dimensions[get_column_letter(col_idx)].width = 18
+            else:
+                ws.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 4, 38)
 
         # --- Style Missing_Invoices ---
         ws_miss = wb["Missing_Invoices"]
@@ -729,16 +914,33 @@ def generate_excel_bytes(
         for cell in ws_miss[1]:
             cell.fill, cell.font = header_fill, header_font
             cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        apply_formulas_and_merges(
+            ws=ws_miss,
+            header_row=1,
+            data_start_row=2,
+            group_key_col_name="Missing / Expected Bill No",
+            merge_header_cols=["Missing / Expected Bill No", "Status", "PDF Printed Bill No"] + [c for c in BILL_HEADER_MERGE_COLS if c != "Bill No"],
+            merge_total_cols=INVOICE_TOTAL_MERGE_COLS,
+            apply_zebra=False,
+        )
+
         miss_cols = max(len(missing_df.columns), 1)
-        for r_idx in range(2, ws_miss.max_row + 1):
-            st_val = str(ws_miss.cell(row=r_idx, column=2).value or "")
-            r_fill = not_uploaded_fill if "Not Uploaded" in st_val else mismatch_fill
-            for c_idx in range(1, miss_cols + 1):
-                ws_miss.cell(row=r_idx, column=c_idx).fill = r_fill
         for c_idx in range(1, miss_cols + 1):
             hdr = str(ws_miss.cell(row=1, column=c_idx).value or "")
-            max_len = max((len(str(ws_miss.cell(row=r, column=c_idx).value or "")) for r in range(1, ws_miss.max_row + 1)), default=10)
-            ws_miss.column_dimensions[get_column_letter(c_idx)].width = 50 if "Remark" in hdr else min(max_len + 4, 38)
+            max_len = len(hdr)
+            for r in range(2, ws_miss.max_row + 1):
+                val = str(ws_miss.cell(row=r, column=c_idx).value or "")
+                if not val.startswith("="):
+                    max_len = max(max_len, len(val))
+                if "Remark" in hdr:
+                    ws_miss.cell(row=r, column=c_idx).alignment = Alignment(wrap_text=True, vertical="top")
+            if "Remark" in hdr:
+                ws_miss.column_dimensions[get_column_letter(c_idx)].width = 50
+            elif hdr in ("Gross Total", "CGST (2.5%)", "SGST (2.5%)", "IGST (5%)", "Invoice Round Off", "Invoice Grand Total", "PDF Printed Total", "Amount (TON x Rate)"):
+                ws_miss.column_dimensions[get_column_letter(c_idx)].width = 18
+            else:
+                ws_miss.column_dimensions[get_column_letter(c_idx)].width = min(max_len + 4, 38)
 
     return output.getvalue()
 
