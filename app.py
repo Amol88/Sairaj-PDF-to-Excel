@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Tuple
 
 import gdown
 import openpyxl
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
 from pypdf import PdfReader
@@ -18,7 +18,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Invoice PDF to Excel Extractor (Turbo)", page_icon="⚡", layout="wide")
 st.title("⚡ Building Material Invoice PDF to Excel Extractor")
-st.caption("Accurate Metal-Wise TON & Total • PDF Auto-Check • 1 Row = 1 Metal Type • Google Drive Fast Import")
+st.caption("Accurate Metal-Wise TON & Total • Clear Invoice Separation • PDF Auto-Check • Google Drive Fast Import")
 
 DATE_PAT = r"(?:\d{1,2}[-/\.](?:[A-Za-z]{3,9}|\d{1,2})[-/\.]\d{2,4})"
 NUM_PAT = r"\d+(?:,\d+)*(?:\.\d+)?"
@@ -237,7 +237,6 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             ton_val, rate_val, amt_val = to_float(ton_s), to_float(rate_s), to_float(amt_s)
             summary_rates[metal_norm] = rate_val
 
-            # Check if other_cols has Date / Vehicle / Challan
             d_date = ""
             rem_tokens = []
             for tok in other_cols:
@@ -250,8 +249,7 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
                 else:
                     rem_tokens.append(tok)
 
-            if d_date or len(rem_tokens) >= 1 and not (len(rem_tokens) == 1 and rem_tokens[0].isdigit()):
-                # Separate Challan (pure digits/short code) vs Vehicle (has letters)
+            if d_date or (len(rem_tokens) >= 1 and not (len(rem_tokens) == 1 and rem_tokens[0].isdigit())):
                 challan_no, veh_no = "", ""
                 for tok in rem_tokens:
                     if re.search(r"[A-Za-z]", tok) and not veh_no:
@@ -619,7 +617,14 @@ def find_missing_invoices(master_df: pd.DataFrame, skipped_df: pd.DataFrame) -> 
 
 
 @st.cache_data(show_spinner=False)
-def generate_excel_bytes(master_df: pd.DataFrame, missing_df: pd.DataFrame, company_name: str, company_address: str, company_gstin: str, company_pan: str) -> bytes:
+def generate_excel_bytes(
+    master_df: pd.DataFrame,
+    missing_df: pd.DataFrame,
+    company_name: str,
+    company_address: str,
+    company_gstin: str,
+    company_pan: str,
+) -> bytes:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         master_df.to_excel(writer, sheet_name="Master_Invoice_Data", index=False, startrow=4)
@@ -631,6 +636,14 @@ def generate_excel_bytes(master_df: pd.DataFrame, missing_df: pd.DataFrame, comp
         company_bg = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
         not_uploaded_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
         mismatch_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+
+        # Alternate invoice colors & borders for clear invoice separation
+        inv_fill_1 = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
+        inv_fill_2 = PatternFill(start_color="EAF1FB", end_color="EAF1FB", fill_type="solid")
+        thin_side = Side(style="thin", color="D9D9D9")
+        thick_bottom = Side(style="medium", color="1F4E78")
+        normal_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+        end_inv_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thick_bottom)
 
         ws = wb["Master_Invoice_Data"]
         num_cols = max(len(master_df.columns), 1)
@@ -664,6 +677,38 @@ def generate_excel_bytes(master_df: pd.DataFrame, missing_df: pd.DataFrame, comp
             cell.fill, cell.font = header_fill, header_font
             cell.alignment = Alignment(horizontal="center", vertical="center")
 
+        # Find Bill No column index dynamically
+        bill_col_idx = 2
+        for c_idx in range(1, num_cols + 1):
+            if str(ws.cell(row=5, column=c_idx).value or "").strip() == "Bill No":
+                bill_col_idx = c_idx
+                break
+
+        # Apply alternate shading + thick bottom border at the end of every invoice
+        prev_bill = None
+        use_alt_color = False
+        for row_idx in range(6, ws.max_row + 1):
+            curr_bill = str(ws.cell(row=row_idx, column=bill_col_idx).value or "").strip()
+            next_bill = (
+                str(ws.cell(row=row_idx + 1, column=bill_col_idx).value or "").strip()
+                if row_idx < ws.max_row
+                else None
+            )
+
+            if prev_bill is not None and curr_bill != prev_bill:
+                use_alt_color = not use_alt_color
+            prev_bill = curr_bill
+
+            row_fill = inv_fill_2 if use_alt_color else inv_fill_1
+            is_last_row_of_invoice = (next_bill is None) or (next_bill != curr_bill)
+            row_border = end_inv_border if is_last_row_of_invoice else normal_border
+
+            for col_idx in range(1, num_cols + 1):
+                cell = ws.cell(row=row_idx, column=col_idx)
+                cell.fill = row_fill
+                cell.border = row_border
+
+        # Column widths, wrap text & Mismatch highlight
         for col_idx in range(1, num_cols + 1):
             hdr = str(ws.cell(row=5, column=col_idx).value or "")
             max_len = len(hdr)
@@ -677,6 +722,7 @@ def generate_excel_bytes(master_df: pd.DataFrame, missing_df: pd.DataFrame, comp
                     cell.fill = mismatch_fill
             ws.column_dimensions[get_column_letter(col_idx)].width = 50 if "Remark" in hdr else min(max_len + 4, 38)
 
+        # --- Style Missing_Invoices ---
         ws_miss = wb["Missing_Invoices"]
         ws_miss.freeze_panes = "A2"
         ws_miss.auto_filter.ref = ws_miss.dimensions
