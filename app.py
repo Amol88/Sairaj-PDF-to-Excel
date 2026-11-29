@@ -21,8 +21,8 @@ st.title("⚡ Building Material Invoice PDF to Excel Extractor")
 st.caption("Formula-Based Excel • Single Merged Remark per Invoice • Smart Dispatch Parser • Google Drive Fast Import")
 
 DATE_PAT = r"(?:\d{1,2}[-/\.](?:[A-Za-z]{3,9}|\d{1,2})[-/\.]\d{2,4})"
+MONTH_YR_PAT = r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[-\s/]?\d{2,4}\b"
 NUM_PAT = r"\d+(?:,\d+)*(?:\.\d+)?"
-# Matches full (MH04 MH 0777, MH-04-AB-1234, MH04AB1234) & short (KU 3900, MH 0777) vehicle numbers
 VEH_PAT = r"\b(?:[A-Z]{2}\s*-?\s*\d{1,2}\s*-?\s*[A-Z]{1,3}\s*-?\s*\d{1,4}|[A-Z]{2,3}\s*-?\s*\d{3,4})\b"
 
 MASTER_COLUMNS = [
@@ -130,32 +130,34 @@ def extract_header_dispatch_fallback(p1_lines: List[str]) -> Tuple[str, str, str
 def extract_dispatch_fields_from_left(left_str: str) -> Tuple[str, str, str, str]:
     """
     Robustly extracts (dispatch_date, challan_no, vehicle_no, metal_type)
-    from text before TON/Rate/Amount — works even with single-space separation.
+    from text before TON/Rate/Amount — ignores standalone Month-Year labels like 'Mar-26'.
     """
     work = left_str.strip()
 
-    # 1. Extract Dispatch Date anywhere
+    # 1. Extract full Dispatch Date (e.g., 27-Oct-26, 09/04/2026)
     d_date = ""
     m_dt = re.search(DATE_PAT, work)
     if m_dt:
         d_date = parse_date_ddmmyyyy(m_dt.group(0))
         work = (work[: m_dt.start()] + "  " + work[m_dt.end() :]).strip()
 
-    # 2. Extract Vehicle No anywhere (full or short format)
+    # 2. Remove standalone Month-Year labels like "Mar-26", "Apr-26" so they aren't treated as Vehicle No
+    work = re.sub(MONTH_YR_PAT, "  ", work, flags=re.IGNORECASE).strip()
+
+    # 3. Extract Vehicle No anywhere (full or short format)
     veh_no = ""
     m_vh = re.search(VEH_PAT, work, re.IGNORECASE)
     if m_vh:
         veh_no = re.sub(r"\s+", " ", m_vh.group(0).strip().upper())
         work = (work[: m_vh.start()] + "  " + work[m_vh.end() :]).strip()
 
-    # 3. Separate remaining tokens into Challan No & Metal Type
+    # 4. Separate remaining tokens into Challan No & Metal Type
     cols = [c.strip() for c in re.split(r"\s{2,}", work) if c.strip()]
     challan_no = ""
     metal_raw = ""
 
     if len(cols) >= 2:
         metal_raw = cols[-1]
-        # Remaining tokens before metal_raw
         rem = cols[:-1]
         for tok in rem:
             if not veh_no and re.search(r"[A-Za-z]", tok) and re.search(r"\d", tok):
@@ -164,7 +166,6 @@ def extract_dispatch_fields_from_left(left_str: str) -> Tuple[str, str, str, str
                 challan_no = tok
     elif len(cols) == 1:
         single = cols[0]
-        # Check if single token starts with Challan No followed by 1 space + Metal (e.g., "38 20 MM" or "52 C. SAND")
         m_ch_m = re.match(r"^(\d+[A-Za-z0-9/\-]*)(?!\s*MM\b)\s+(.+)$", single, re.IGNORECASE)
         if m_ch_m and (d_date or veh_no):
             challan_no = m_ch_m.group(1).strip()
@@ -350,7 +351,6 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
                 continue
 
             ton_val = to_float(m_ton_end.group(1))
-            # Pass from Date up to before TON so Sr. No. at start is ignored
             dispatch_slice = s[m_dt.start() : m_ton_end.start()].strip()
             d_date, challan_no, veh_no, metal_norm = extract_dispatch_fields_from_left(dispatch_slice)
 
@@ -394,8 +394,9 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             if hdr_rem:
                 all_invoice_remarks.append(hdr_rem)
     else:
-        # 1-Page Invoice: Sum exact vehicle-wise TON per Metal Type
-        for item in (p1_dispatch_rows or p2_dispatch_rows):
+        # 1-Page Invoice: Combine all Page 1 rows so NO item is ever dropped
+        all_p1_rows = p1_summary_rows + p1_dispatch_rows
+        for item in (all_p1_rows or p2_dispatch_rows):
             key = (item["metal_type"], float(item["rate"]))
             if key not in grouped:
                 grouped[key] = {"metal_type": item["metal_type"], "rate": float(item["rate"]), "ton": 0.0, "trips": 0}
@@ -472,7 +473,6 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             "Invoice Grand Total": inv_grand_total if idx == 0 else None,
             "PDF Printed Total": pdf_printed_total if idx == 0 else None,
             "Check Status": check_status if idx == 0 else None,
-            # Single combined remark for the whole invoice (placed on 1st row & merged in Excel)
             "Remark (Disp Date - Ch No - Veh No)": combined_invoice_remark if idx == 0 else None,
             "Source File": source_filename,
         })
@@ -577,7 +577,6 @@ def recalculate_invoice_columns(df: pd.DataFrame) -> pd.DataFrame:
         df.at[df.index[start_idx], "Invoice Grand Total"] = grand
         df.at[df.index[start_idx], "Check Status"] = chk
 
-        # Combine remarks if loading an older Excel where remarks were split across rows
         if "Remark (Disp Date - Ch No - Veh No)" in df.columns:
             rems = [
                 str(v).strip()
