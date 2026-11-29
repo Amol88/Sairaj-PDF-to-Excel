@@ -18,10 +18,12 @@ import streamlit as st
 
 st.set_page_config(page_title="Invoice PDF to Excel Extractor (Turbo)", page_icon="⚡", layout="wide")
 st.title("⚡ Building Material Invoice PDF to Excel Extractor")
-st.caption("Formula-Based Excel • Merged Same-Bill Cells • Metal-Wise TON & GST • Google Drive Fast Import")
+st.caption("Formula-Based Excel • Single Merged Remark per Invoice • Smart Dispatch Parser • Google Drive Fast Import")
 
 DATE_PAT = r"(?:\d{1,2}[-/\.](?:[A-Za-z]{3,9}|\d{1,2})[-/\.]\d{2,4})"
 NUM_PAT = r"\d+(?:,\d+)*(?:\.\d+)?"
+# Matches full (MH04 MH 0777, MH-04-AB-1234, MH04AB1234) & short (KU 3900, MH 0777) vehicle numbers
+VEH_PAT = r"\b(?:[A-Z]{2}\s*-?\s*\d{1,2}\s*-?\s*[A-Z]{1,3}\s*-?\s*\d{1,4}|[A-Z]{2,3}\s*-?\s*\d{3,4})\b"
 
 MASTER_COLUMNS = [
     "Invoice Date", "Bill No", "Bill To Name", "Bill To Address",
@@ -50,7 +52,7 @@ BILL_HEADER_MERGE_COLS = [
 INVOICE_TOTAL_MERGE_COLS = [
     "Gross Total", "CGST (2.5%)", "SGST (2.5%)", "IGST (5%)",
     "Invoice Round Off", "Invoice Grand Total", "PDF Printed Total",
-    "Check Status", "Source File",
+    "Check Status", "Remark (Disp Date - Ch No - Veh No)", "Source File",
 ]
 
 
@@ -104,6 +106,80 @@ def extract_pdf_printed_total(p1_lines: List[str]) -> Optional[float]:
     return None
 
 
+def extract_header_dispatch_fallback(p1_lines: List[str]) -> Tuple[str, str, str]:
+    """Reads Challan Date, Challan No, Vehicle No from header box if not marked 'Attached'."""
+    h_date, h_challan, h_veh = "", "", ""
+    for line in p1_lines[:25]:
+        if not h_challan:
+            m_ch = re.search(r"Challan\s*No\.?\s*[:\-]?\s*([A-Za-z0-9/\-]+)", line, re.IGNORECASE)
+            if m_ch and "attach" not in m_ch.group(1).lower():
+                h_challan = m_ch.group(1).strip()
+        if not h_date:
+            m_dt = re.search(r"Challan\s*Date\s*[:\-]?\s*(" + DATE_PAT + r")", line, re.IGNORECASE)
+            if m_dt:
+                h_date = parse_date_ddmmyyyy(m_dt.group(1))
+        if not h_veh:
+            m_vh = re.search(r"Vehic(?:le|al)\s*No\.?\s*[:\-]?\s*(.+?)(?:\s{3,}|$)", line, re.IGNORECASE)
+            if m_vh and "attach" not in m_vh.group(1).lower():
+                val = m_vh.group(1).strip()
+                if val:
+                    h_veh = re.sub(r"\s+", " ", val.upper())
+    return h_date, h_challan, h_veh
+
+
+def extract_dispatch_fields_from_left(left_str: str) -> Tuple[str, str, str, str]:
+    """
+    Robustly extracts (dispatch_date, challan_no, vehicle_no, metal_type)
+    from text before TON/Rate/Amount — works even with single-space separation.
+    """
+    work = left_str.strip()
+
+    # 1. Extract Dispatch Date anywhere
+    d_date = ""
+    m_dt = re.search(DATE_PAT, work)
+    if m_dt:
+        d_date = parse_date_ddmmyyyy(m_dt.group(0))
+        work = (work[: m_dt.start()] + "  " + work[m_dt.end() :]).strip()
+
+    # 2. Extract Vehicle No anywhere (full or short format)
+    veh_no = ""
+    m_vh = re.search(VEH_PAT, work, re.IGNORECASE)
+    if m_vh:
+        veh_no = re.sub(r"\s+", " ", m_vh.group(0).strip().upper())
+        work = (work[: m_vh.start()] + "  " + work[m_vh.end() :]).strip()
+
+    # 3. Separate remaining tokens into Challan No & Metal Type
+    cols = [c.strip() for c in re.split(r"\s{2,}", work) if c.strip()]
+    challan_no = ""
+    metal_raw = ""
+
+    if len(cols) >= 2:
+        metal_raw = cols[-1]
+        # Remaining tokens before metal_raw
+        rem = cols[:-1]
+        for tok in rem:
+            if not veh_no and re.search(r"[A-Za-z]", tok) and re.search(r"\d", tok):
+                veh_no = re.sub(r"\s+", " ", tok.upper())
+            elif not challan_no:
+                challan_no = tok
+    elif len(cols) == 1:
+        single = cols[0]
+        # Check if single token starts with Challan No followed by 1 space + Metal (e.g., "38 20 MM" or "52 C. SAND")
+        m_ch_m = re.match(r"^(\d+[A-Za-z0-9/\-]*)(?!\s*MM\b)\s+(.+)$", single, re.IGNORECASE)
+        if m_ch_m and (d_date or veh_no):
+            challan_no = m_ch_m.group(1).strip()
+            metal_raw = m_ch_m.group(2).strip()
+        else:
+            metal_raw = single
+
+    return d_date, challan_no, veh_no, normalize_metal(metal_raw)
+
+
+def format_remark_entry(d_date: str, challan_no: str, veh_no: str) -> str:
+    parts = [str(p).strip() for p in (d_date, challan_no, veh_no) if str(p).strip()]
+    return " - ".join(parts)
+
+
 def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
     reader = PdfReader(io.BytesIO(pdf_bytes))
     if not reader.pages:
@@ -115,6 +191,7 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
 
     p1_lines = p1_text.splitlines()
     pdf_printed_total = extract_pdf_printed_total(p1_lines)
+    hdr_date, hdr_challan, hdr_veh = extract_header_dispatch_fallback(p1_lines)
 
     # 1. Bill No & Invoice Date
     bill_no, invoice_date, bill_no_idx = "", "", None
@@ -199,7 +276,7 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             hsn_code = m_hsn.group(1).strip()
             break
 
-    # 5. Extract Page 1 Table Rows (Column-Safe Split)
+    # 5. Extract Page 1 Table Rows
     tbl_start, tbl_end = None, None
     for idx, line in enumerate(p1_lines):
         if tbl_start is None and (
@@ -230,47 +307,35 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
                 continue
 
             left_str, ton_s, rate_s, amt_s = m_tail.groups()
-            cols = [c.strip() for c in re.split(r"\s{2,}", left_str.strip()) if c.strip()]
-            if not cols:
-                continue
-
-            metal_norm = normalize_metal(cols[-1])
-            other_cols = cols[:-1]
             ton_val, rate_val, amt_val = to_float(ton_s), to_float(rate_s), to_float(amt_s)
+            d_date, challan_no, veh_no, metal_norm = extract_dispatch_fields_from_left(left_str)
+
+            if not metal_norm:
+                continue
             summary_rates[metal_norm] = rate_val
 
-            d_date = ""
-            rem_tokens = []
-            for tok in other_cols:
-                m_dt = re.search(DATE_PAT, tok)
-                if m_dt and not d_date:
-                    d_date = parse_date_ddmmyyyy(m_dt.group(0))
-                    rest = (tok[:m_dt.start()] + " " + tok[m_dt.end():]).strip()
-                    if rest:
-                        rem_tokens.append(rest)
-                else:
-                    rem_tokens.append(tok)
-
-            if d_date or (len(rem_tokens) >= 1 and not (len(rem_tokens) == 1 and rem_tokens[0].isdigit())):
-                challan_no, veh_no = "", ""
-                for tok in rem_tokens:
-                    if re.search(r"[A-Za-z]", tok) and not veh_no:
-                        veh_no = re.sub(r"\s+", " ", tok.upper())
-                    elif not challan_no:
-                        challan_no = tok
-                    elif not veh_no:
-                        veh_no = tok
+            if d_date or veh_no or (challan_no and not challan_no.isdigit()):
                 p1_dispatch_rows.append({
-                    "dispatch_date": d_date, "challan_no": challan_no, "vehicle_no": veh_no,
-                    "metal_type": metal_norm, "ton": ton_val, "rate": rate_val, "amount": amt_val,
+                    "dispatch_date": d_date or hdr_date,
+                    "challan_no": challan_no or hdr_challan,
+                    "vehicle_no": veh_no or hdr_veh,
+                    "metal_type": metal_norm,
+                    "ton": ton_val,
+                    "rate": rate_val,
+                    "amount": amt_val,
                 })
             else:
                 p1_summary_rows.append({
-                    "dispatch_date": invoice_date, "challan_no": "", "vehicle_no": "",
-                    "metal_type": metal_norm, "ton": ton_val, "rate": rate_val, "amount": amt_val,
+                    "dispatch_date": hdr_date or invoice_date,
+                    "challan_no": hdr_challan,
+                    "vehicle_no": hdr_veh,
+                    "metal_type": metal_norm,
+                    "ton": ton_val,
+                    "rate": rate_val,
+                    "amount": amt_val,
                 })
 
-    # 6. Extract Page 2+ Challan / Dispatch Table
+    # 6. Extract Page 2+ Challan / Dispatch Table (Single-Space Safe!)
     p2_dispatch_rows: List[dict] = []
     for page in reader.pages[1:]:
         p_text = page.extract_text(extraction_mode="layout") or ""
@@ -284,60 +349,63 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             if not m_dt or not m_ton_end:
                 continue
 
-            d_date = parse_date_ddmmyyyy(m_dt.group(0))
             ton_val = to_float(m_ton_end.group(1))
-            mid = s[m_dt.end() : m_ton_end.start()].strip()
-            mid_cols = [c.strip() for c in re.split(r"\s{2,}", mid) if c.strip()]
-            if not mid_cols:
-                continue
+            # Pass from Date up to before TON so Sr. No. at start is ignored
+            dispatch_slice = s[m_dt.start() : m_ton_end.start()].strip()
+            d_date, challan_no, veh_no, metal_norm = extract_dispatch_fields_from_left(dispatch_slice)
 
-            metal_norm = normalize_metal(mid_cols[-1])
-            rem = mid_cols[:-1]
-            challan_no, veh_no = "", ""
-            for tok in rem:
-                if re.search(r"[A-Za-z]", tok) and not veh_no:
-                    veh_no = re.sub(r"\s+", " ", tok.upper())
-                elif not challan_no:
-                    challan_no = tok
-                elif not veh_no:
-                    veh_no = tok
-
-            if metal_norm:
+            if d_date or veh_no or challan_no:
                 p2_dispatch_rows.append({
-                    "dispatch_date": d_date, "challan_no": challan_no, "vehicle_no": veh_no,
-                    "metal_type": metal_norm, "ton": ton_val, "rate": summary_rates.get(metal_norm, 0.0),
+                    "dispatch_date": d_date,
+                    "challan_no": challan_no,
+                    "vehicle_no": veh_no,
+                    "metal_type": metal_norm,
+                    "ton": ton_val,
+                    "rate": summary_rates.get(metal_norm, 0.0),
                 })
 
-    # 7. Group by (Metal Type, Rate)
+    # 7. Group by (Metal Type, Rate) + Build ONE Combined Remark for the Entire Invoice
     grouped = OrderedDict()
+    all_invoice_remarks: List[str] = []
+
     if p1_summary_rows and not p1_dispatch_rows:
+        # 2-Page Invoice: Page 1 Summary has exact billed TON, Rate, Amount
         for s_item in p1_summary_rows:
             key = (s_item["metal_type"], float(s_item["rate"]))
             if key not in grouped:
-                grouped[key] = {"metal_type": s_item["metal_type"], "rate": float(s_item["rate"]), "ton": 0.0, "trips": 0, "remarks": []}
+                grouped[key] = {"metal_type": s_item["metal_type"], "rate": float(s_item["rate"]), "ton": 0.0, "trips": 0}
             grouped[key]["ton"] += float(s_item["ton"])
 
         if p2_dispatch_rows:
             for d_item in p2_dispatch_rows:
+                rem_str = format_remark_entry(d_item["dispatch_date"], d_item["challan_no"], d_item["vehicle_no"])
+                if rem_str:
+                    all_invoice_remarks.append(rem_str)
                 matched_key = next((k for k in grouped.keys() if k[0] == d_item["metal_type"]), None)
                 if matched_key is not None:
                     grouped[matched_key]["trips"] += 1
-                    parts = [str(p).strip() for p in (d_item["dispatch_date"], d_item["challan_no"], d_item["vehicle_no"]) if str(p).strip()]
-                    if parts:
-                        grouped[matched_key]["remarks"].append(" - ".join(parts))
+            for k in grouped:
+                if grouped[k]["trips"] == 0:
+                    grouped[k]["trips"] = 1
         else:
             for k in grouped:
                 grouped[k]["trips"] = 1
+            hdr_rem = format_remark_entry(hdr_date, hdr_challan, hdr_veh)
+            if hdr_rem:
+                all_invoice_remarks.append(hdr_rem)
     else:
+        # 1-Page Invoice: Sum exact vehicle-wise TON per Metal Type
         for item in (p1_dispatch_rows or p2_dispatch_rows):
             key = (item["metal_type"], float(item["rate"]))
             if key not in grouped:
-                grouped[key] = {"metal_type": item["metal_type"], "rate": float(item["rate"]), "ton": 0.0, "trips": 0, "remarks": []}
+                grouped[key] = {"metal_type": item["metal_type"], "rate": float(item["rate"]), "ton": 0.0, "trips": 0}
             grouped[key]["ton"] += float(item["ton"])
             grouped[key]["trips"] += 1
-            parts = [str(p).strip() for p in (item["dispatch_date"], item["challan_no"], item["vehicle_no"]) if str(p).strip()]
-            if parts:
-                grouped[key]["remarks"].append(" - ".join(parts))
+            rem_str = format_remark_entry(item["dispatch_date"], item["challan_no"], item["vehicle_no"])
+            if rem_str:
+                all_invoice_remarks.append(rem_str)
+
+    combined_invoice_remark = " | ".join(all_invoice_remarks)
 
     # 8. Calculate Invoice Totals (GST charged on Invoice's Total Amount)
     is_maharashtra = customer_state.lower() == "maharashtra"
@@ -372,7 +440,8 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             "Trips": 0, "TON": 0.0, "Rate": 0.0, "Amount (TON x Rate)": 0.0,
             "Gross Total": 0.0, "CGST (2.5%)": 0.0, "SGST (2.5%)": 0.0, "IGST (5%)": 0.0,
             "Invoice Round Off": 0.0, "Invoice Grand Total": 0.0, "PDF Printed Total": pdf_printed_total,
-            "Check Status": check_status, "Remark (Disp Date - Ch No - Veh No)": "", "Source File": source_filename,
+            "Check Status": check_status, "Remark (Disp Date - Ch No - Veh No)": combined_invoice_remark,
+            "Source File": source_filename,
         })
         return [row]
 
@@ -395,7 +464,6 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             "TON": m_ton,
             "Rate": m_rate,
             "Amount (TON x Rate)": m_amount,
-            # Invoice-level totals shown on 1st row (and merged with live formulas in Excel)
             "Gross Total": inv_gross if idx == 0 else None,
             "CGST (2.5%)": inv_cgst if idx == 0 else None,
             "SGST (2.5%)": inv_sgst if idx == 0 else None,
@@ -404,7 +472,8 @@ def parse_pdf_invoice(pdf_bytes: bytes, source_filename: str) -> List[dict]:
             "Invoice Grand Total": inv_grand_total if idx == 0 else None,
             "PDF Printed Total": pdf_printed_total if idx == 0 else None,
             "Check Status": check_status if idx == 0 else None,
-            "Remark (Disp Date - Ch No - Veh No)": " | ".join(g["remarks"]),
+            # Single combined remark for the whole invoice (placed on 1st row & merged in Excel)
+            "Remark (Disp Date - Ch No - Veh No)": combined_invoice_remark if idx == 0 else None,
             "Source File": source_filename,
         })
 
@@ -457,12 +526,10 @@ def reorder_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def recalculate_invoice_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Recomputes formula-driven columns safely when reloading a merged/formula Excel file."""
     if df.empty or "Bill No" not in df.columns:
         return df
 
     df = df.copy()
-    # Forward-fill merged bill header columns
     for col in BILL_HEADER_MERGE_COLS + ["Source File"]:
         if col in df.columns:
             df[col] = df[col].ffill()
@@ -474,7 +541,6 @@ def recalculate_invoice_columns(df: pd.DataFrame) -> pd.DataFrame:
     for col in ["Gross Total", "CGST (2.5%)", "SGST (2.5%)", "IGST (5%)", "Invoice Round Off", "Invoice Grand Total", "Check Status"]:
         df[col] = None
 
-    # Recompute invoice-level totals per Bill No block
     bill_series = df["Bill No"].astype(str).str.strip()
     start_idx = 0
     n = len(df)
@@ -510,6 +576,17 @@ def recalculate_invoice_columns(df: pd.DataFrame) -> pd.DataFrame:
         df.at[df.index[start_idx], "Invoice Round Off"] = rnd_off
         df.at[df.index[start_idx], "Invoice Grand Total"] = grand
         df.at[df.index[start_idx], "Check Status"] = chk
+
+        # Combine remarks if loading an older Excel where remarks were split across rows
+        if "Remark (Disp Date - Ch No - Veh No)" in df.columns:
+            rems = [
+                str(v).strip()
+                for v in df["Remark (Disp Date - Ch No - Veh No)"].iloc[start_idx : end_idx + 1]
+                if pd.notna(v) and str(v).strip()
+            ]
+            combined_rem = " | ".join(rems)
+            for rr in range(start_idx, end_idx + 1):
+                df.at[df.index[rr], "Remark (Disp Date - Ch No - Veh No)"] = combined_rem if rr == start_idx else None
 
         start_idx = end_idx + 1
 
@@ -696,7 +773,6 @@ def apply_formulas_and_merges(
     merge_total_cols: List[str],
     apply_zebra: bool = True,
 ):
-    """Injects live Excel formulas (Amount, Gross Total, CGST/SGST/IGST, Round Off, Grand Total, Check Status) and merges same-bill cells."""
     col_map: Dict[str, int] = {}
     for c_idx in range(1, ws.max_column + 1):
         hdr = str(ws.cell(row=header_row, column=c_idx).value or "").strip()
@@ -719,6 +795,7 @@ def apply_formulas_and_merges(
     grand_col = col_map.get("Invoice Grand Total")
     pdf_tot_col = col_map.get("PDF Printed Total")
     chk_col = col_map.get("Check Status")
+    rem_col = col_map.get("Remark (Disp Date - Ch No - Veh No)")
 
     ton_L = get_column_letter(ton_col) if ton_col else ""
     rate_L = get_column_letter(rate_col) if rate_col else ""
@@ -746,7 +823,6 @@ def apply_formulas_and_merges(
         if c is not None
     }
 
-    # Group contiguous rows by group_key_col_name (Bill No / Missing Bill No)
     blocks: List[Tuple[int, int]] = []
     r = data_start_row
     while r <= ws.max_row:
@@ -770,7 +846,6 @@ def apply_formulas_and_merges(
         else:
             block_fill = not_uploaded_fill if is_not_uploaded else mismatch_fill
 
-        # 1. Per-row formulas & styling
         for row_idx in range(s, e + 1):
             if not is_not_uploaded and ton_col and rate_col and amt_col:
                 ws.cell(row=row_idx, column=amt_col).value = f"=ROUND({ton_L}{row_idx}*{rate_L}{row_idx},2)"
@@ -783,7 +858,6 @@ def apply_formulas_and_merges(
                 if c_idx in num_fmt_cols:
                     cell.number_format = "#,##0.00"
 
-        # 2. Invoice-level formulas (placed on top row `s` of the block)
         if not is_not_uploaded:
             if gross_col and amt_col:
                 ws.cell(row=s, column=gross_col).value = f"=SUM({amt_L}{s}:{amt_L}{e})"
@@ -808,7 +882,6 @@ def apply_formulas_and_merges(
                     for row_idx in range(s, e + 1):
                         ws.cell(row=row_idx, column=chk_col).fill = mismatch_fill
 
-        # 3. Merge repeated Bill Header & Invoice Total columns when bill spans multiple rows
         if e > s:
             for col_name in merge_header_cols:
                 c_idx = col_map.get(col_name)
@@ -824,7 +897,12 @@ def apply_formulas_and_merges(
                 if not c_idx:
                     continue
                 ws.merge_cells(start_row=s, start_column=c_idx, end_row=e, end_column=c_idx)
-                ws.cell(row=s, column=c_idx).alignment = Alignment(vertical="center", horizontal="right" if c_idx in num_fmt_cols else "center")
+                if c_idx == rem_col:
+                    ws.cell(row=s, column=c_idx).alignment = Alignment(vertical="top", horizontal="left", wrap_text=True)
+                else:
+                    ws.cell(row=s, column=c_idx).alignment = Alignment(
+                        vertical="center", horizontal="right" if c_idx in num_fmt_cols else "center"
+                    )
 
 
 @st.cache_data(show_spinner=False)
@@ -846,7 +924,6 @@ def generate_excel_bytes(
         header_font = Font(color="FFFFFF", bold=True, size=11)
         company_bg = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
 
-        # --- Style Master_Invoice_Data ---
         ws = wb["Master_Invoice_Data"]
         num_cols = max(len(master_df.columns), 1)
         last_col = get_column_letter(num_cols)
@@ -889,7 +966,6 @@ def generate_excel_bytes(
             apply_zebra=True,
         )
 
-        # Column widths & Remark wrap
         for col_idx in range(1, num_cols + 1):
             hdr = str(ws.cell(row=5, column=col_idx).value or "")
             max_len = len(hdr)
@@ -899,15 +975,14 @@ def generate_excel_bytes(
                 if not val.startswith("="):
                     max_len = max(max_len, len(val))
                 if "Remark" in hdr:
-                    cell.alignment = Alignment(wrap_text=True, vertical="top")
+                    cell.alignment = Alignment(wrap_text=True, vertical="top", horizontal="left")
             if "Remark" in hdr:
-                ws.column_dimensions[get_column_letter(col_idx)].width = 50
+                ws.column_dimensions[get_column_letter(col_idx)].width = 55
             elif hdr in ("Gross Total", "CGST (2.5%)", "SGST (2.5%)", "IGST (5%)", "Invoice Round Off", "Invoice Grand Total", "PDF Printed Total", "Amount (TON x Rate)"):
                 ws.column_dimensions[get_column_letter(col_idx)].width = 18
             else:
                 ws.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 4, 38)
 
-        # --- Style Missing_Invoices ---
         ws_miss = wb["Missing_Invoices"]
         ws_miss.freeze_panes = "A2"
         ws_miss.auto_filter.ref = ws_miss.dimensions
@@ -934,9 +1009,9 @@ def generate_excel_bytes(
                 if not val.startswith("="):
                     max_len = max(max_len, len(val))
                 if "Remark" in hdr:
-                    ws_miss.cell(row=r, column=c_idx).alignment = Alignment(wrap_text=True, vertical="top")
+                    ws_miss.cell(row=r, column=c_idx).alignment = Alignment(wrap_text=True, vertical="top", horizontal="left")
             if "Remark" in hdr:
-                ws_miss.column_dimensions[get_column_letter(c_idx)].width = 50
+                ws_miss.column_dimensions[get_column_letter(c_idx)].width = 55
             elif hdr in ("Gross Total", "CGST (2.5%)", "SGST (2.5%)", "IGST (5%)", "Invoice Round Off", "Invoice Grand Total", "PDF Printed Total", "Amount (TON x Rate)"):
                 ws_miss.column_dimensions[get_column_letter(c_idx)].width = 18
             else:
