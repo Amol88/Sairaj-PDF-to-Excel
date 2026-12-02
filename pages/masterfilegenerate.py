@@ -17,7 +17,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Saikrupa Auto Invoice Data Extractor", page_icon="⚡", layout="wide")
 st.title("⚡ Saikrupa PDF to Auto-Invoice Excel Extractor")
-st.caption("Direct Sync with Saikrupa_Auto_Invoice_Generator_2_Formats • Auto Sales_Data & Party_Master • Live Helper Formulas")
+st.caption("100% Automated Single-Page Tax Invoice • Auto Sales_Data & Party_Master • Zero #REF! Errors")
 
 DATE_PAT = r"(?:\d{1,2}[-/\.](?:[A-Za-z]{3,9}|\d{1,2})[-/\.]\d{2,4})"
 MONTH_YR_PAT = r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[-\s/]?\d{2,4}\b"
@@ -63,8 +63,10 @@ MISSING_COLUMNS = ["Missing / Expected Bill No", "Status", "PDF Printed Bill No"
 
 
 def parse_date_obj(raw: str) -> Optional[datetime]:
-    if not raw:
+    if not raw or pd.isna(raw):
         return None
+    if isinstance(raw, datetime):
+        return raw
     s = str(raw).strip().replace(".", "-").replace("/", "-")
     for fmt in ("%d-%m-%Y", "%d-%m-%y", "%d-%b-%y", "%d-%b-%Y", "%d-%B-%y", "%d-%B-%Y", "%Y-%m-%d"):
         try:
@@ -106,19 +108,28 @@ def extract_bill_number_int(bill_no) -> Optional[int]:
     return int(digits[-1]) if digits else None
 
 
-def clean_invoice_no_val(bill_no: str):
-    """Returns int if purely numeric (e.g. 115) so Excel lookup formulas match yellow box exactly."""
+def clean_invoice_no_val(bill_no):
+    if pd.isna(bill_no):
+        return ""
     s = str(bill_no).strip()
+    if re.fullmatch(r"\d+\.0+", s):
+        return int(float(s))
     if s.isdigit():
         return int(s)
     return s
 
 
-def clean_challan_val(ch_no: str):
+def clean_challan_val(ch_no):
+    if ch_no is None or pd.isna(ch_no):
+        return None
     s = str(ch_no).strip()
+    if not s or s.lower() == "nan":
+        return None
+    if re.fullmatch(r"\d+\.0+", s):
+        return int(float(s))
     if s.isdigit():
         return int(s)
-    return s if s else None
+    return s
 
 
 def extract_filename_bill_int(filename: str) -> Optional[int]:
@@ -199,7 +210,6 @@ def extract_dispatch_fields_smart(text: str) -> Tuple[str, str, str, str]:
 
 
 def parse_pdf_for_auto_generator(pdf_bytes: bytes, source_filename: str) -> Tuple[List[dict], Optional[dict]]:
-    """Extracts both Sales_Data rows (trip-wise) and Party_Master record from a PDF."""
     reader = PdfReader(io.BytesIO(pdf_bytes))
     if not reader.pages:
         raise ValueError("PDF me koi page nahi mila.")
@@ -230,7 +240,7 @@ def parse_pdf_for_auto_generator(pdf_bytes: bytes, source_filename: str) -> Tupl
     inv_dt_obj = parse_date_obj(inv_date_raw)
     inv_date_str = format_date_str(inv_dt_obj) or inv_date_raw
 
-    # 2. Party Details (Bill To & Shipping Address)
+    # 2. Party Details
     bill_to_idx, gst_idx, ship_col = None, None, None
     for idx, line in enumerate(p1_lines):
         if bill_to_idx is None and re.search(r"Bill\s*To", line, re.IGNORECASE):
@@ -371,7 +381,7 @@ def parse_pdf_for_auto_generator(pdf_bytes: bytes, source_filename: str) -> Tupl
                     "rate": rate_val,
                 })
 
-    # 6. Extract Page 2+ Challan / Dispatch Table (even if Date/Challan/Vehicle missing)
+    # 6. Extract Page 2+ Challan / Dispatch Table
     p2_dispatch_rows: List[dict] = []
     for page in reader.pages[1:]:
         p_text = page.extract_text(extraction_mode="layout") or ""
@@ -615,16 +625,108 @@ def find_missing_invoices(sales_df: pd.DataFrame, skipped_df: pd.DataFrame) -> p
     return pd.DataFrame(out)[MISSING_COLUMNS] if out else pd.DataFrame(columns=MISSING_COLUMNS)
 
 
+def automate_single_page_tax_invoice(ws_inv, first_inv_no, max_sales_row: int):
+    """
+    Injects 100% live Excel formulas into 'Single-Page Tax Invoice' so typing ANY
+    Invoice No. in Yellow Box L7 auto-fills Party, Date, Consolidated Metals, Trips (1-22), and GST!
+    """
+    R = max(max_sales_row, 500)
+    yellow_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+
+    # Input Cell L7 (Invoice No.)
+    ws_inv["L7"] = first_inv_no
+    ws_inv["L7"].fill = yellow_fill
+    ws_inv["L7"].font = Font(name="Calibri", size=12, bold=True, color="000000")
+
+    # Party Details (A7, A8, A10)
+    ws_inv["A7"] = f'=IFERROR(INDEX(Sales_Data!$C$2:$C${R},MATCH($L$7,Sales_Data!$A$2:$A${R},0)),"")'
+    ws_inv["A8"] = '=IF($A$7="","",IFERROR(INDEX(Party_Master!$B$2:$B$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),""))'
+    ws_inv["A10"] = (
+        '=IF($A$7="","","GSTIN / PAN: "&'
+        'IFERROR(INDEX(Party_Master!$D$2:$D$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),"")&'
+        '"  |  State: "&IFERROR(INDEX(Party_Master!$E$2:$E$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),"")&'
+        '" ("&IFERROR(INDEX(Party_Master!$F$2:$F$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),"")&")")'
+    )
+
+    # Invoice Date (L8), Total Trips (L9), Billing Period (L10)
+    ws_inv["L8"] = f'=IFERROR(INDEX(Sales_Data!$B$2:$B${R},MATCH($L$7,Sales_Data!$A$2:$A${R},0)),"")'
+    ws_inv["L8"].number_format = "dd/mm/yyyy"
+    ws_inv["L9"] = f'=IF($L$7="","",COUNTIF(Sales_Data!$A$2:$A${R},$L$7)&" Trips (Listed Below)")'
+    ws_inv["L10"] = (
+        f'=IF($L$7="","",IFERROR('
+        f'TEXT(INDEX(Sales_Data!$D$2:$D${R},MATCH(1,Sales_Data!$N$2:$N${R},0)),"dd-mmm-yyyy")&" to "&'
+        f'TEXT(INDEX(Sales_Data!$D$2:$D${R},MATCH(COUNTIF(Sales_Data!$A$2:$A${R},$L$7),Sales_Data!$N$2:$N${R},0)),"dd-mmm-yyyy"),""))'
+    )
+
+    # Consolidated Material Summary (Rows 13 to 21 -> up to 9 unique Material+Rate items)
+    for k in range(1, 10):
+        r = 12 + k
+        ws_inv[f"A{r}"] = f'=IFERROR(IF(MATCH({k},Sales_Data!$P$2:$P${R},0)>0,{k},""),"")'
+        ws_inv[f"B{r}"] = (
+            f'=IF(A{r}="","",INDEX(Sales_Data!$G$2:$G${R},MATCH(A{r},Sales_Data!$P$2:$P${R},0))&" ("&'
+            f'COUNTIFS(Sales_Data!$A$2:$A${R},$L$7,Sales_Data!$G$2:$G${R},INDEX(Sales_Data!$G$2:$G${R},MATCH(A{r},Sales_Data!$P$2:$P${R},0)),Sales_Data!$J$2:$J${R},M{r})&" Trips)")'
+        )
+        ws_inv[f"I{r}"] = f'=IF(A{r}="","",INDEX(Sales_Data!$H$2:$H${R},MATCH(A{r},Sales_Data!$P$2:$P${R},0)))'
+        ws_inv[f"K{r}"] = (
+            f'=IF(A{r}="","",SUMIFS(Sales_Data!$I$2:$I${R},Sales_Data!$A$2:$A${R},$L$7,'
+            f'Sales_Data!$G$2:$G${R},INDEX(Sales_Data!$G$2:$G${R},MATCH(A{r},Sales_Data!$P$2:$P${R},0)),Sales_Data!$J$2:$J${R},M{r}))'
+        )
+        ws_inv[f"K{r}"].number_format = "#,##0.00"
+        ws_inv[f"M{r}"] = f'=IF(A{r}="","",INDEX(Sales_Data!$J$2:$J${R},MATCH(A{r},Sales_Data!$P$2:$P${R},0)))'
+        ws_inv[f"M{r}"].number_format = "#,##0.00"
+        ws_inv[f"N{r}"] = f'=IF(A{r}="","",ROUND(K{r}*M{r},2))'
+        ws_inv[f"N{r}"].number_format = "#,##0.00"
+
+    # Row 22: Consolidated Totals
+    ws_inv["A22"] = f'="Total Consolidated Quantity ("&COUNTIF(Sales_Data!$A$2:$A${R},$L$7)&" Trips)"'
+    ws_inv["K22"] = "=SUM(K13:K21)"
+    ws_inv["N22"] = "=SUM(N13:N21)"
+
+    # Trip-Wise Dispatch & Challan Details (Rows 26 to 36: Left = Trips 1-11, Right = Trips 12-22)
+    for offset in range(11):
+        row = 26 + offset
+        # Left Block (Trips 1..11)
+        t_left = offset + 1
+        ws_inv[f"A{row}"] = f'=IF({t_left}<=COUNTIF(Sales_Data!$A$2:$A${R},$L$7),{t_left},"")'
+        ws_inv[f"B{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$D$2:$D${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"B{row}"].number_format = "dd-mmm-yy"
+        ws_inv[f"C{row}"] = f'=IF(A{row}="","",IF(INDEX(Sales_Data!$E$2:$E${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$E$2:$E${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))))'
+        ws_inv[f"D{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$F$2:$F${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"E{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$G$2:$G${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"F{row}"] = f'=IF(A{row}="","",INDEX(Sales_Data!$I$2:$I${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"F{row}"].number_format = "#,##0.00"
+        ws_inv[f"G{row}"] = f'=IF(A{row}="","",IF(INDEX(Sales_Data!$K$2:$K${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$K$2:$K${R},MATCH(A{row},Sales_Data!$N$2:$N${R},0))))'
+
+        # Right Block (Trips 12..22)
+        t_right = offset + 12
+        ws_inv[f"I{row}"] = f'=IF({t_right}<=COUNTIF(Sales_Data!$A$2:$A${R},$L$7),{t_right},"")'
+        ws_inv[f"J{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$D$2:$D${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"J{row}"].number_format = "dd-mmm-yy"
+        ws_inv[f"K{row}"] = f'=IF(I{row}="","",IF(INDEX(Sales_Data!$E$2:$E${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$E$2:$E${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))))'
+        ws_inv[f"L{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$F$2:$F${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"M{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$G$2:$G${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"N{row}"] = f'=IF(I{row}="","",INDEX(Sales_Data!$I$2:$I${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0)))'
+        ws_inv[f"N{row}"].number_format = "#,##0.00"
+        ws_inv[f"O{row}"] = f'=IF(I{row}="","",IF(INDEX(Sales_Data!$K$2:$K${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))="","",INDEX(Sales_Data!$K$2:$K${R},MATCH(I{row},Sales_Data!$N$2:$N${R},0))))'
+
+    # Auto GST (Maharashtra = CGST 2.5% + SGST 2.5%, Other = IGST 5%)
+    state_lookup = 'LOWER(TRIM(IFERROR(INDEX(Party_Master!$E$2:$E$1000,MATCH($A$7,Party_Master!$A$2:$A$1000,0)),"Maharashtra")))'
+    ws_inv["M38"] = "=N22"
+    ws_inv["I39"] = f'=IF({state_lookup}="maharashtra","Add: CGST @ 2.5%","Add: IGST @ 5%")'
+    ws_inv["M39"] = f'=IF({state_lookup}="maharashtra",ROUND(M38*0.025,2),ROUND(M38*0.05,2))'
+    ws_inv["I40"] = f'=IF({state_lookup}="maharashtra","Add: SGST @ 2.5%","")'
+    ws_inv["M40"] = f'=IF({state_lookup}="maharashtra",ROUND(M38*0.025,2),0)'
+    ws_inv["M41"] = "=ROUND(SUM(M38:M40),0)-SUM(M38:M40)"
+    ws_inv["M42"] = "=ROUND(SUM(M38:M40),0)"
+    ws_inv["A39"] = ""  # Clear old hardcoded amount in words
+
+
 def write_sales_and_party_to_workbook(
     sales_df: pd.DataFrame,
     party_df: pd.DataFrame,
     missing_df: pd.DataFrame,
     template_bytes: Optional[bytes],
 ) -> bytes:
-    """
-    If template_bytes is provided, injects Sales_Data & Party_Master directly into
-    Saikrupa_Auto_Invoice_Generator_2_Formats-v2.xlsx while preserving Format_1 & Format_2!
-    """
     if template_bytes:
         wb = openpyxl.load_workbook(io.BytesIO(template_bytes))
     else:
@@ -633,30 +735,33 @@ def write_sales_and_party_to_workbook(
         ws_default.title = "Sales_Data"
         wb.create_sheet("Party_Master")
 
+    has_single_page = "Single-Page Tax Invoice" in wb.sheetnames
+    has_two_formats = ("Format_1_Consolidated" in wb.sheetnames) and ("Format_2_Detailed" in wb.sheetnames)
+
     header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
     header_font = Font(color="FFFFFF", bold=True, size=11)
     thin = Side(style="thin", color="D9D9D9")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-    # --- 1. Populate Sales_Data (Columns A to Q with exact Auto-Invoice Helper Formulas) ---
+    # --- 1. Populate Sales_Data ---
     ws_s = wb["Sales_Data"] if "Sales_Data" in wb.sheetnames else wb.create_sheet("Sales_Data")
-    full_sales_headers = SALES_COLUMNS + [
-        "Helper: F1 Trip Seq",
-        "Helper: Prod+Rate Key",
-        "Helper: F1 Unique Seq",
-        "Helper: F2 Trip Seq",
-    ]
+    if ws_s.max_row > 0:
+        ws_s.delete_rows(1, ws_s.max_row)
 
-    # Clear old data rows (Row 2 onwards)
-    if ws_s.max_row > 1:
-        ws_s.delete_rows(2, ws_s.max_row - 1)
+    if has_single_page:
+        full_sales_headers = SALES_COLUMNS + ["Helper: Trip Seq", "Helper: Prod+Rate Key", "Helper: Unique Seq"]
+    elif has_two_formats:
+        full_sales_headers = SALES_COLUMNS + [
+            "Helper: F1 Trip Seq", "Helper: Prod+Rate Key", "Helper: F1 Unique Seq", "Helper: F2 Trip Seq"
+        ]
+    else:
+        full_sales_headers = SALES_COLUMNS
 
-    if not template_bytes:
-        for c_idx, h in enumerate(full_sales_headers, start=1):
-            cell = ws_s.cell(row=1, column=c_idx, value=h)
-            cell.fill, cell.font = header_fill, header_font
-            cell.alignment = Alignment(horizontal="center", vertical="center")
-        ws_s.freeze_panes = "A2"
+    for c_idx, h in enumerate(full_sales_headers, start=1):
+        cell = ws_s.cell(row=1, column=c_idx, value=h)
+        cell.fill, cell.font = header_fill, header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws_s.freeze_panes = "A2"
 
     for idx, row in sales_df.iterrows():
         r = idx + 2
@@ -681,47 +786,38 @@ def write_sales_and_party_to_workbook(
         royalty = row["Royalty Brass"]
         ws_s.cell(row=r, column=11, value=None if pd.isna(royalty) or royalty == "" else royalty)
 
-        # Column L: Taxable Amount Formula
         c_amt = ws_s.cell(row=r, column=12, value=f'=IF(I{r}="","",ROUND(I{r}*J{r},2))')
         c_amt.number_format = "#,##0.00"
         ws_s.cell(row=r, column=13, value=None if pd.isna(row["Remarks"]) or row["Remarks"] == "" else row["Remarks"])
 
-        # Columns N, O, P, Q: Exact Helper Formulas for Format_1_Consolidated & Format_2_Detailed
-        ws_s.cell(
-            row=r,
-            column=14,
-            value=f'=IF(AND(A{r}<>"",A{r}=\'Format_1_Consolidated\'!$L$6),COUNTIF(INDIRECT("A2:A"&ROW()),\'Format_1_Consolidated\'!$L$6),"")',
-        )
-        ws_s.cell(
-            row=r,
-            column=15,
-            value=f'=IF(A{r}="","",A{r}&"|"&G{r}&"|"&TEXT(J{r},"0.00"))',
-        )
-        ws_s.cell(
-            row=r,
-            column=16,
-            value=f'=IF(AND(A{r}<>"",A{r}=\'Format_1_Consolidated\'!$L$6,COUNTIF(INDIRECT("O2:O"&ROW()),O{r})=1),MAX(INDIRECT("P1:P"&ROW()-1))+1,"")',
-        )
-        ws_s.cell(
-            row=r,
-            column=17,
-            value=f'=IF(AND(A{r}<>"",A{r}=\'Format_2_Detailed\'!$F$6),COUNTIF(INDIRECT("A2:A"&ROW()),\'Format_2_Detailed\'!$F$6),"")',
-        )
+        # Add ONLY the helper formulas matching the active template (ZERO #REF! errors)
+        if has_single_page:
+            ws_s.cell(row=r, column=14, value=f'=IF(AND(A{r}<>"",A{r}=\'Single-Page Tax Invoice\'!$L$7),COUNTIF($A$2:A{r},\'Single-Page Tax Invoice\'!$L$7),"")')
+            ws_s.cell(row=r, column=15, value=f'=IF(A{r}="","",A{r}&"|"&G{r}&"|"&TEXT(J{r},"0.00"))')
+            ws_s.cell(row=r, column=16, value=f'=IF(AND(A{r}<>"",A{r}=\'Single-Page Tax Invoice\'!$L$7,COUNTIF($O$2:O{r},O{r})=1),MAX($P$1:P{r-1})+1,"")')
+        elif has_two_formats:
+            ws_s.cell(row=r, column=14, value=f'=IF(AND(A{r}<>"",A{r}=\'Format_1_Consolidated\'!$L$6),COUNTIF($A$2:A{r},\'Format_1_Consolidated\'!$L$6),"")')
+            ws_s.cell(row=r, column=15, value=f'=IF(A{r}="","",A{r}&"|"&G{r}&"|"&TEXT(J{r},"0.00"))')
+            ws_s.cell(row=r, column=16, value=f'=IF(AND(A{r}<>"",A{r}=\'Format_1_Consolidated\'!$L$6,COUNTIF($O$2:O{r},O{r})=1),MAX($P$1:P{r-1})+1,"")')
+            ws_s.cell(row=r, column=17, value=f'=IF(AND(A{r}<>"",A{r}=\'Format_2_Detailed\'!$F$6),COUNTIF($A$2:A{r},\'Format_2_Detailed\'!$F$6),"")')
 
         for c_i in range(1, 14):
             ws_s.cell(row=r, column=c_i).border = border
 
+    # Auto-fit Sales_Data columns so dates never show ########
+    s_widths = [12, 14, 34, 14, 12, 16, 16, 10, 12, 13, 13, 18, 16, 16, 22, 16, 16]
+    for i, w in enumerate(s_widths[: len(full_sales_headers)], start=1):
+        ws_s.column_dimensions[get_column_letter(i)].width = w
+
     # --- 2. Populate Party_Master ---
     ws_p = wb["Party_Master"] if "Party_Master" in wb.sheetnames else wb.create_sheet("Party_Master")
-    if ws_p.max_row > 1:
-        ws_p.delete_rows(2, ws_p.max_row - 1)
-
-    if not template_bytes:
-        for c_idx, h in enumerate(PARTY_COLUMNS, start=1):
-            cell = ws_p.cell(row=1, column=c_idx, value=h)
-            cell.fill, cell.font = header_fill, header_font
-            cell.alignment = Alignment(horizontal="center", vertical="center")
-        ws_p.freeze_panes = "A2"
+    if ws_p.max_row > 0:
+        ws_p.delete_rows(1, ws_p.max_row)
+    for c_idx, h in enumerate(PARTY_COLUMNS, start=1):
+        cell = ws_p.cell(row=1, column=c_idx, value=h)
+        cell.fill, cell.font = header_fill, header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws_p.freeze_panes = "A2"
 
     for idx, row in party_df.iterrows():
         r = idx + 2
@@ -730,7 +826,16 @@ def write_sales_and_party_to_workbook(
             ws_p.cell(row=r, column=c_idx, value=None if pd.isna(val) else val)
             ws_p.cell(row=r, column=c_idx).border = border
 
-    # --- 3. Populate Missing_Invoices ---
+    p_widths = [34, 48, 48, 20, 16, 12]
+    for i, w in enumerate(p_widths, start=1):
+        ws_p.column_dimensions[get_column_letter(i)].width = w
+
+    # --- 3. Automate 'Single-Page Tax Invoice' if present ---
+    if has_single_page and not sales_df.empty:
+        first_inv = clean_invoice_no_val(sales_df.iloc[0]["Invoice No."])
+        automate_single_page_tax_invoice(wb["Single-Page Tax Invoice"], first_inv, len(sales_df) + 20)
+
+    # --- 4. Populate Missing_Invoices ---
     if not missing_df.empty:
         ws_m = wb["Missing_Invoices"] if "Missing_Invoices" in wb.sheetnames else wb.create_sheet("Missing_Invoices")
         if ws_m.max_row > 0:
@@ -759,15 +864,17 @@ if "skipped_df" not in st.session_state:
     st.session_state.skipped_df = pd.DataFrame(columns=MISSING_COLUMNS)
 if "template_bytes" not in st.session_state:
     st.session_state.template_bytes = None
+if "template_name" not in st.session_state:
+    st.session_state.template_name = ""
 
 # ==========================================
 # SIDEBAR: TEMPLATE UPLOAD
 # ==========================================
 with st.sidebar:
-    st.header("1️⃣ Auto-Invoice Template Upload Karein")
-    st.caption("Apna `Saikrupa_Auto_Invoice_Generator_2_Formats-v2.xlsx` upload karein taaki data seedha usi me save ho.")
+    st.header("1️⃣ Invoice Template Upload Karein")
+    st.caption("`Single-Page_Tax_Invoice_Saikrupa_Enterprises-v2.xlsx` upload karein — app ise 100% automatic bana dega.")
     with st.form("load_template_form", clear_on_submit=True):
-        tpl_file = st.file_uploader("Upload Saikrupa Excel Template (.xlsx)", type=["xlsx"])
+        tpl_file = st.file_uploader("Upload Excel Template (.xlsx)", type=["xlsx"])
         load_existing_rows = st.checkbox("Template me purana data bhi saath rakhein", value=False)
         tpl_clicked = st.form_submit_button("📥 Load Template", use_container_width=True)
 
@@ -775,6 +882,7 @@ with st.sidebar:
         try:
             raw_tpl = tpl_file.getvalue()
             st.session_state.template_bytes = raw_tpl
+            st.session_state.template_name = tpl_file.name
             if load_existing_rows:
                 xls = pd.ExcelFile(io.BytesIO(raw_tpl))
                 if "Sales_Data" in xls.sheet_names:
@@ -791,12 +899,12 @@ with st.sidebar:
                             p_df[c] = None
                     p_df = p_df[p_df["Party Name"].notna()][PARTY_COLUMNS]
                     st.session_state.party_df = p_df.reset_index(drop=True)
-            st.success("✅ Template load ho gaya! Ab PDFs extract karke seedha isi me download karein.")
+            st.success(f"✅ Template `{tpl_file.name}` load ho gaya!")
         except Exception as e:
             st.error(f"Error: {e}")
 
     if st.session_state.template_bytes is not None:
-        st.info("📄 Template Active: Format_1 & Format_2 preserved")
+        st.info(f"📄 Active Template: `{st.session_state.template_name}`")
 
     st.divider()
     overwrite_duplicates = st.checkbox("Duplicate Invoice No. overwrite karein", value=False)
@@ -868,15 +976,10 @@ if not st.session_state.sales_df.empty:
         missing_df,
         st.session_state.template_bytes,
     )
-    out_filename = (
-        f"Saikrupa_Auto_Invoice_Updated_{datetime.now().strftime('%d%m%Y')}.xlsx"
-        if st.session_state.template_bytes
-        else f"Saikrupa_Sales_And_Party_Data_{datetime.now().strftime('%d%m%Y')}.xlsx"
-    )
     st.download_button(
-        label="⬇️ Download Ready-to-Use Auto Invoice Excel (.xlsx)",
+        label="⬇️ Download Automated Tax Invoice Excel (.xlsx)",
         data=excel_bytes,
-        file_name=out_filename,
+        file_name=f"Saikrupa_Automated_Invoice_{datetime.now().strftime('%d%m%Y')}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
         use_container_width=True,
