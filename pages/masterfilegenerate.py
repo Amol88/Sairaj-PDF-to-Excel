@@ -1,0 +1,883 @@
+import io
+import os
+import re
+import tempfile
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
+
+import gdown
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+import pandas as pd
+from pypdf import PdfReader
+import streamlit as st
+
+st.set_page_config(page_title="Saikrupa Auto Invoice Data Extractor", page_icon="⚡", layout="wide")
+st.title("⚡ Saikrupa PDF to Auto-Invoice Excel Extractor")
+st.caption("Direct Sync with Saikrupa_Auto_Invoice_Generator_2_Formats • Auto Sales_Data & Party_Master • Live Helper Formulas")
+
+DATE_PAT = r"(?:\d{1,2}[-/\.](?:[A-Za-z]{3,9}|\d{1,2})[-/\.]\d{2,4})"
+MONTH_YR_PAT = r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*[-\s/]?\d{2,4}\b"
+NUM_PAT = r"\d+(?:,\d+)*(?:\.\d+)?"
+VEH_PAT = r"\b(?:[A-Z]{2}\s*-?\s*\d{1,2}\s*-?\s*[A-Z]{1,3}\s*-?\s*\d{1,4}|[A-Z]{2,3}\s*-?\s*\d{3,4})\b"
+METAL_PAT = (
+    r"\b(?:"
+    r"\d{1,2}\s*MM(?:\s*(?:METAL|AGGREGATE|KAPCHI|GRIT))?"
+    r"|C\.?\s*SAND|M\.?\s*SAND|R\.?\s*SAND|P\.?\s*SAND"
+    r"|CRUSH(?:ED)?\s*SAND|WASH(?:ED)?\s*SAND|RIVER\s*SAND|PLASTER\s*SAND"
+    r"|G\.?\s*S\.?\s*B\.?|W\.?\s*M\.?\s*M\.?"
+    r"|STONE\s*DUST|CRUSH\s*DUST|DUST"
+    r"|RUBBLE|MURUM|KAPCHI|SOLING|BOULDER|WATER|METAL|AGGREGATE"
+    r")\b"
+)
+
+SALES_COLUMNS = [
+    "Invoice No.",
+    "Invoice Date",
+    "Party Name",
+    "Dispatch Date",
+    "Challan No.",
+    "Vehicle No.",
+    "Material / Metal",
+    "HSN Code",
+    "Qty (Ton)",
+    "Rate (₹/Ton)",
+    "Royalty Brass",
+    "Taxable Amount (₹)",
+    "Remarks",
+]
+
+PARTY_COLUMNS = [
+    "Party Name",
+    "Billing Address",
+    "Shipping Address",
+    "GSTIN / PAN",
+    "State",
+    "State Code",
+]
+
+MISSING_COLUMNS = ["Missing / Expected Bill No", "Status", "PDF Printed Bill No", "Party Name", "Source File"]
+
+
+def parse_date_obj(raw: str) -> Optional[datetime]:
+    if not raw:
+        return None
+    s = str(raw).strip().replace(".", "-").replace("/", "-")
+    for fmt in ("%d-%m-%Y", "%d-%m-%y", "%d-%b-%y", "%d-%b-%Y", "%d-%B-%y", "%d-%B-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def format_date_str(dt: Optional[datetime]) -> str:
+    return dt.strftime("%d-%b-%Y") if isinstance(dt, datetime) else ""
+
+
+def normalize_state(state_str: str) -> str:
+    if not state_str:
+        return ""
+    cleaned = re.sub(r"[^a-zA-Z\s]", "", state_str).strip()
+    return "Maharashtra" if "maharas" in cleaned.lower() else cleaned.title()
+
+
+def normalize_metal(metal_str: str) -> str:
+    if not metal_str:
+        return ""
+    m = re.sub(r"\s+", " ", metal_str.strip().upper())
+    m = re.sub(r"^(\d+)\s*MM$", r"\1 MM", m)
+    m = re.sub(r"^C\.?\s*SAND$", "C. SAND", m)
+    m = re.sub(r"^M\.?\s*SAND$", "M. SAND", m)
+    m = re.sub(r"^R\.?\s*SAND$", "R. SAND", m)
+    m = re.sub(r"^G\.?\s*S\.?\s*B\.?$", "GSB", m)
+    return m
+
+
+def to_float(val: str) -> float:
+    return float(str(val).replace(",", "").strip())
+
+
+def extract_bill_number_int(bill_no) -> Optional[int]:
+    digits = re.findall(r"\d+", str(bill_no))
+    return int(digits[-1]) if digits else None
+
+
+def clean_invoice_no_val(bill_no: str):
+    """Returns int if purely numeric (e.g. 115) so Excel lookup formulas match yellow box exactly."""
+    s = str(bill_no).strip()
+    if s.isdigit():
+        return int(s)
+    return s
+
+
+def clean_challan_val(ch_no: str):
+    s = str(ch_no).strip()
+    if s.isdigit():
+        return int(s)
+    return s if s else None
+
+
+def extract_filename_bill_int(filename: str) -> Optional[int]:
+    m = re.match(r"^\s*(\d+)", str(filename).strip())
+    return int(m.group(1)) if m else None
+
+
+def extract_header_dispatch_fallback(p1_lines: List[str]) -> Tuple[str, str, str]:
+    h_date, h_challan, h_veh = "", "", ""
+    for line in p1_lines[:25]:
+        if not h_challan:
+            m_ch = re.search(r"Challan\s*No\.?\s*[:\-]?\s*([A-Za-z0-9/\-]+)", line, re.IGNORECASE)
+            if m_ch and "attach" not in m_ch.group(1).lower():
+                h_challan = m_ch.group(1).strip()
+        if not h_date:
+            m_dt = re.search(r"Challan\s*Date\s*[:\-]?\s*(" + DATE_PAT + r")", line, re.IGNORECASE)
+            if m_dt:
+                h_date = m_dt.group(1).strip()
+        if not h_veh:
+            m_vh = re.search(r"Vehic(?:le|al)\s*No\.?\s*[:\-]?\s*(.+?)(?:\s{3,}|$)", line, re.IGNORECASE)
+            if m_vh and "attach" not in m_vh.group(1).lower():
+                val = m_vh.group(1).strip()
+                if val:
+                    h_veh = re.sub(r"\s+", " ", val.upper())
+    return h_date, h_challan, h_veh
+
+
+def extract_dispatch_fields_smart(text: str) -> Tuple[str, str, str, str]:
+    work = text.strip()
+
+    d_date = ""
+    m_dt = re.search(DATE_PAT, work)
+    if m_dt:
+        d_date = m_dt.group(0).strip()
+        work = (work[: m_dt.start()] + "  " + work[m_dt.end() :]).strip()
+
+    work = re.sub(MONTH_YR_PAT, "  ", work, flags=re.IGNORECASE).strip()
+
+    metal_raw = ""
+    m_met = re.search(METAL_PAT, work, re.IGNORECASE)
+    if m_met:
+        metal_raw = m_met.group(0).strip()
+        work = (work[: m_met.start()] + "  " + work[m_met.end() :]).strip()
+
+    veh_no = ""
+    m_vh = re.search(VEH_PAT, work, re.IGNORECASE)
+    if m_vh:
+        veh_no = re.sub(r"\s+", " ", m_vh.group(0).strip().upper())
+        work = (work[: m_vh.start()] + "  " + work[m_vh.end() :]).strip()
+
+    rem_tokens = [c.strip() for c in re.split(r"\s{2,}", work) if c.strip()]
+    challan_no = ""
+    extra_metal_parts = []
+
+    for tok in rem_tokens:
+        if re.fullmatch(r"\d+(?:[/\-]\d+)?", tok):
+            if not challan_no:
+                challan_no = tok
+        elif not veh_no and re.search(r"[A-Za-z]", tok) and re.search(r"\d", tok) and len(tok) <= 14:
+            veh_no = re.sub(r"\s+", " ", tok.upper())
+        else:
+            extra_metal_parts.append(tok)
+
+    if not metal_raw and extra_metal_parts:
+        candidate = " ".join(extra_metal_parts).strip()
+        m_after = re.match(r"^(.+?[A-Za-z].*?)\s+(\d+)$", candidate)
+        m_before = re.match(r"^(\d+)\s+(.+?[A-Za-z].*)$", candidate)
+        if m_after and not challan_no:
+            metal_raw = m_after.group(1).strip()
+            challan_no = m_after.group(2).strip()
+        elif m_before and not challan_no:
+            challan_no = m_before.group(1).strip()
+            metal_raw = m_before.group(2).strip()
+        else:
+            metal_raw = candidate
+
+    return d_date, challan_no, veh_no, normalize_metal(metal_raw)
+
+
+def parse_pdf_for_auto_generator(pdf_bytes: bytes, source_filename: str) -> Tuple[List[dict], Optional[dict]]:
+    """Extracts both Sales_Data rows (trip-wise) and Party_Master record from a PDF."""
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    if not reader.pages:
+        raise ValueError("PDF me koi page nahi mila.")
+
+    p1_text = reader.pages[0].extract_text(extraction_mode="layout") or ""
+    if not p1_text.strip():
+        raise ValueError("Is PDF me readable text nahi hai (scanned image PDF ho sakta hai).")
+
+    p1_lines = p1_text.splitlines()
+    hdr_date, hdr_challan, hdr_veh = extract_header_dispatch_fallback(p1_lines)
+
+    # 1. Bill No & Invoice Date
+    bill_no, inv_date_raw, bill_no_idx = "", "", None
+    for idx, line in enumerate(p1_lines):
+        if not bill_no:
+            m_bill = re.search(r"Bill\s*No\.?\s*[:\-]?\s*([A-Za-z0-9/\-]+)", line, re.IGNORECASE)
+            if m_bill:
+                bill_no, bill_no_idx = m_bill.group(1).strip(), idx
+        if not inv_date_raw:
+            m_date = re.search(r"Date\s*[:\-]?\s*(" + DATE_PAT + r")", line, re.IGNORECASE)
+            if m_date:
+                inv_date_raw = m_date.group(1).strip()
+    if not bill_no:
+        m_fn = re.match(r"^\s*(\d+)", source_filename)
+        if m_fn:
+            bill_no = m_fn.group(1)
+
+    inv_dt_obj = parse_date_obj(inv_date_raw)
+    inv_date_str = format_date_str(inv_dt_obj) or inv_date_raw
+
+    # 2. Party Details (Bill To & Shipping Address)
+    bill_to_idx, gst_idx, ship_col = None, None, None
+    for idx, line in enumerate(p1_lines):
+        if bill_to_idx is None and re.search(r"Bill\s*To", line, re.IGNORECASE):
+            bill_to_idx = idx
+        if gst_idx is None and re.search(r"GST\s*NO", line, re.IGNORECASE):
+            gst_idx = idx
+            break
+    if bill_to_idx is None and bill_no_idx is not None:
+        bill_to_idx = bill_no_idx
+
+    bill_to_lines, shipping_lines = [], []
+    if bill_to_idx is not None and gst_idx is not None:
+        for line in p1_lines[bill_to_idx:gst_idx]:
+            m_ship = re.search(r"Shipping\s*Ad+ress?\s*[:\-]?", line, re.IGNORECASE)
+            if m_ship:
+                ship_col = m_ship.start()
+                after = line[m_ship.end():].strip()
+                if after:
+                    shipping_lines.append(after)
+                break
+        for line in p1_lines[bill_to_idx + 1 : gst_idx]:
+            if not line.strip():
+                continue
+            if ship_col is not None and len(line) > ship_col:
+                left_part = line[:ship_col].strip()
+                right_part = re.sub(r"^Shipping\s*Ad+ress?\s*[:\-]?\s*", "", line[ship_col:].strip(), flags=re.IGNORECASE).strip()
+                if left_part:
+                    bill_to_lines.append(left_part)
+                if right_part:
+                    shipping_lines.append(right_part)
+            else:
+                left_part = re.sub(r"Shipping\s*Ad+ress?\s*[:\-]?.*$", "", line, flags=re.IGNORECASE).strip()
+                if left_part:
+                    bill_to_lines.append(left_part)
+
+    party_name = bill_to_lines[0] if bill_to_lines else ""
+    billing_address = ", ".join(bill_to_lines[1:]) if len(bill_to_lines) > 1 else ""
+    shipping_address = ", ".join(shipping_lines) or billing_address
+
+    # 3. GSTIN / PAN, State & State Code
+    gstin_pan, state = "", ""
+    if gst_idx is not None:
+        gst_line = p1_lines[gst_idx]
+        m_gstin = re.search(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z][0-9A-Z]{1,3})\b", gst_line)
+        m_pan = re.search(r"\b([A-Z]{5}\d{4}[A-Z])\b", gst_line)
+        parts = re.split(r"\s{3,}", gst_line.strip())
+        if m_gstin:
+            gstin_pan = m_gstin.group(1).strip()
+        elif m_pan:
+            gstin_pan = m_pan.group(1).strip()
+        elif parts:
+            left_gst = re.sub(r"^GST\s*NO\.?\s*/?\s*PAN\s*NO\.?\s*[:\-]*\s*", "", parts[0], flags=re.IGNORECASE).strip()
+            gstin_pan = re.sub(r"^(?:GST|PAN)\s*No\.?\s*[:\-]*\s*", "", left_gst, flags=re.IGNORECASE).strip()
+        if len(parts) >= 2 and parts[-1].strip() != gstin_pan:
+            state = normalize_state(parts[-1].strip())
+
+    state_code = ""
+    if re.match(r"^\d{2}[A-Z]{5}", gstin_pan):
+        state_code = gstin_pan[:2]
+    if not state and state_code == "27":
+        state = "Maharashtra"
+    if not state_code and state.lower() == "maharashtra":
+        state_code = "27"
+
+    party_record = None
+    if party_name:
+        party_record = {
+            "Party Name": party_name,
+            "Billing Address": billing_address,
+            "Shipping Address": shipping_address,
+            "GSTIN / PAN": gstin_pan,
+            "State": state,
+            "State Code": int(state_code) if state_code.isdigit() else state_code,
+        }
+
+    # 4. HSN Code
+    hsn_code = ""
+    for line in p1_lines:
+        m_hsn = re.search(r"HSN\s*CODE\.?\s*[:\-]?\s*([0-9]+)", line, re.IGNORECASE)
+        if m_hsn:
+            hsn_code = m_hsn.group(1).strip()
+            break
+
+    # 5. Extract Page 1 Table Rows
+    tbl_start, tbl_end = None, None
+    for idx, line in enumerate(p1_lines):
+        if tbl_start is None and (
+            re.search(r"Product\s*Descriptions?", line, re.IGNORECASE)
+            or (re.search(r"VEHIC", line, re.IGNORECASE) and re.search(r"METAL", line, re.IGNORECASE))
+        ):
+            tbl_start = idx + 1
+        elif tbl_start is not None and (
+            re.search(r"HSN\s*CODE", line, re.IGNORECASE)
+            or re.search(r"Gross\s*Total", line, re.IGNORECASE)
+            or re.search(r"Amount\s*Chag?eable", line, re.IGNORECASE)
+        ):
+            tbl_end = idx
+            break
+
+    summary_rates: Dict[str, float] = {}
+    p1_dispatch_rows: List[dict] = []
+    p1_summary_rows: List[dict] = []
+
+    if tbl_start is not None:
+        for line in p1_lines[tbl_start : (tbl_end if tbl_end else len(p1_lines))]:
+            s = line.strip()
+            if not s or re.search(r"VEHIC|CH\.?\s*NO|METAL\s+TON", s, re.IGNORECASE):
+                continue
+
+            m_tail = re.match(rf"^(.+?)\s+({NUM_PAT})\s+({NUM_PAT})\s+({NUM_PAT})$", s)
+            if not m_tail:
+                continue
+
+            left_str, ton_s, rate_s, _ = m_tail.groups()
+            ton_val, rate_val = to_float(ton_s), to_float(rate_s)
+            d_date, challan_no, veh_no, metal_norm = extract_dispatch_fields_smart(left_str)
+
+            if not metal_norm:
+                continue
+            summary_rates[metal_norm] = rate_val
+
+            if d_date or veh_no or challan_no:
+                p1_dispatch_rows.append({
+                    "dispatch_date": d_date or hdr_date,
+                    "challan_no": challan_no or hdr_challan,
+                    "vehicle_no": veh_no or hdr_veh,
+                    "metal_type": metal_norm,
+                    "ton": ton_val,
+                    "rate": rate_val,
+                })
+            else:
+                p1_summary_rows.append({
+                    "dispatch_date": hdr_date,
+                    "challan_no": hdr_challan,
+                    "vehicle_no": hdr_veh,
+                    "metal_type": metal_norm,
+                    "ton": ton_val,
+                    "rate": rate_val,
+                })
+
+    # 6. Extract Page 2+ Challan / Dispatch Table (even if Date/Challan/Vehicle missing)
+    p2_dispatch_rows: List[dict] = []
+    for page in reader.pages[1:]:
+        p_text = page.extract_text(extraction_mode="layout") or ""
+        for line in p_text.splitlines():
+            s = line.strip()
+            if not s or re.search(r"Sr\.?\s*No|VEHIC|TOTAL|METAL\s+TON|PAGE|DATE\s+CH", s, re.IGNORECASE):
+                continue
+
+            m_ton_end = re.search(rf"\s+({NUM_PAT})$", s)
+            if not m_ton_end:
+                continue
+
+            ton_val = to_float(m_ton_end.group(1))
+            m_dt = re.search(DATE_PAT, s)
+
+            if m_dt and m_dt.start() < m_ton_end.start():
+                dispatch_slice = s[m_dt.start() : m_ton_end.start()].strip()
+            else:
+                dispatch_slice = re.sub(r"^\d+\s{2,}", "", s[: m_ton_end.start()].strip()).strip()
+
+            if not dispatch_slice:
+                continue
+
+            d_date, challan_no, veh_no, metal_norm = extract_dispatch_fields_smart(dispatch_slice)
+            if metal_norm or d_date or veh_no or challan_no:
+                p2_dispatch_rows.append({
+                    "dispatch_date": d_date,
+                    "challan_no": challan_no,
+                    "vehicle_no": veh_no,
+                    "metal_type": metal_norm,
+                    "ton": ton_val,
+                    "rate": summary_rates.get(metal_norm, 0.0),
+                })
+
+    if p2_dispatch_rows:
+        final_trips = p2_dispatch_rows
+    elif p1_dispatch_rows:
+        final_trips = p1_summary_rows + p1_dispatch_rows
+    else:
+        final_trips = p1_summary_rows
+
+    inv_no_val = clean_invoice_no_val(bill_no)
+    rows = []
+    for t in final_trips:
+        ton = round(float(t["ton"]), 2)
+        rate = round(float(t["rate"]), 2)
+        d_dt = parse_date_obj(t["dispatch_date"])
+        rows.append({
+            "Invoice No.": inv_no_val,
+            "Invoice Date": inv_date_str,
+            "Party Name": party_name,
+            "Dispatch Date": format_date_str(d_dt) or t["dispatch_date"],
+            "Challan No.": clean_challan_val(t["challan_no"]),
+            "Vehicle No.": t["vehicle_no"],
+            "Material / Metal": t["metal_type"],
+            "HSN Code": hsn_code,
+            "Qty (Ton)": ton,
+            "Rate (₹/Ton)": rate,
+            "Royalty Brass": None,
+            "Taxable Amount (₹)": round(ton * rate, 2),
+            "Remarks": "",
+        })
+
+    if not rows:
+        rows.append({
+            "Invoice No.": inv_no_val,
+            "Invoice Date": inv_date_str,
+            "Party Name": party_name,
+            "Dispatch Date": "",
+            "Challan No.": None,
+            "Vehicle No.": "",
+            "Material / Metal": "",
+            "HSN Code": hsn_code,
+            "Qty (Ton)": 0.0,
+            "Rate (₹/Ton)": 0.0,
+            "Royalty Brass": None,
+            "Taxable Amount (₹)": 0.0,
+            "Remarks": "",
+        })
+
+    return rows, party_record
+
+
+def download_from_gdrive(url: str) -> List[Tuple[str, bytes]]:
+    pdf_list = []
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_path = gdown.download(url=url.strip(), output=os.path.join(tmpdir, "downloaded_file"), quiet=True, fuzzy=True)
+        if not out_path or not os.path.exists(out_path):
+            raise ValueError("Google Drive se file download nahi ho payi. Check karein ki link 'Anyone with the link' par set hai.")
+        with open(out_path, "rb") as f:
+            raw_bytes = f.read()
+        if raw_bytes[:2] == b"PK":
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                for zname in zf.namelist():
+                    if zname.lower().endswith(".pdf") and not zname.startswith("__MACOSX"):
+                        clean_name = zname.split("/")[-1]
+                        if clean_name:
+                            pdf_list.append((clean_name, zf.read(zname)))
+        elif raw_bytes[:4] == b"%PDF":
+            pdf_list.append((os.path.basename(out_path) + ".pdf", raw_bytes))
+        else:
+            raise ValueError("Downloaded file valid ZIP ya PDF nahi hai.")
+    return pdf_list
+
+
+def extract_pdfs_from_uploads(uploaded_files) -> List[Tuple[str, bytes]]:
+    pdf_list = []
+    for f in uploaded_files:
+        name, raw_bytes = f.name, f.getvalue()
+        if name.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                for zname in zf.namelist():
+                    if zname.lower().endswith(".pdf") and not zname.startswith("__MACOSX"):
+                        clean_name = zname.split("/")[-1]
+                        if clean_name:
+                            pdf_list.append((clean_name, zf.read(zname)))
+        elif name.lower().endswith(".pdf"):
+            pdf_list.append((name, raw_bytes))
+    return pdf_list
+
+
+def sort_sales_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty or "Invoice No." not in df.columns:
+        return df
+    sort_keys = df["Invoice No."].apply(lambda x: extract_bill_number_int(x) or 0)
+    return df.assign(_k=sort_keys).sort_values(by="_k", ascending=True, kind="mergesort").drop(columns=["_k"]).reset_index(drop=True)
+
+
+def process_pdf_batch(pdf_items: List[Tuple[str, bytes]], overwrite_duplicates: bool):
+    total_pdfs = len(pdf_items)
+    if total_pdfs == 0:
+        st.warning("Koi valid PDF file nahi mili.")
+        return
+
+    existing_bills = set()
+    if not st.session_state.sales_df.empty and "Invoice No." in st.session_state.sales_df.columns:
+        existing_bills = set(st.session_state.sales_df["Invoice No."].astype(str).str.strip())
+
+    new_sales, new_parties, new_skipped, skipped_files, error_files = [], [], [], [], []
+    added_bills = 0
+    progress_bar, status_text = st.progress(0), st.empty()
+
+    parsed_results = []
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = {executor.submit(parse_pdf_for_auto_generator, fbytes, fname): fname for fname, fbytes in pdf_items}
+        for done_idx, future in enumerate(as_completed(futures), start=1):
+            fname = futures[future]
+            try:
+                s_rows, p_rec = future.result()
+                parsed_results.append((fname, s_rows, p_rec, None))
+            except Exception as e:
+                parsed_results.append((fname, None, None, str(e)))
+            progress_bar.progress(done_idx / total_pdfs)
+            status_text.text(f"Extracted {done_idx}/{total_pdfs} files...")
+
+    status_text.empty()
+    progress_bar.empty()
+    parsed_results.sort(key=lambda x: x[0])
+
+    for fname, s_rows, p_rec, err in parsed_results:
+        if err:
+            error_files.append(f"{fname}: {err}")
+            continue
+        if p_rec:
+            new_parties.append(p_rec)
+
+        bill_no_str = str(s_rows[0]["Invoice No."]).strip()
+        if bill_no_str in existing_bills and not overwrite_duplicates:
+            skipped_files.append(f"{fname} (Invoice No: {bill_no_str})")
+            fn_num = extract_filename_bill_int(fname)
+            new_skipped.append({
+                "Missing / Expected Bill No": f"{fn_num:02d}" if fn_num is not None else bill_no_str,
+                "Status": f"Duplicate/Wrong Bill No inside PDF (Printed: {bill_no_str})",
+                "PDF Printed Bill No": bill_no_str,
+                "Party Name": s_rows[0]["Party Name"],
+                "Source File": fname,
+            })
+        else:
+            if bill_no_str in existing_bills and overwrite_duplicates:
+                st.session_state.sales_df = st.session_state.sales_df[
+                    st.session_state.sales_df["Invoice No."].astype(str).str.strip() != bill_no_str
+                ]
+            new_sales.extend(s_rows)
+            existing_bills.add(bill_no_str)
+            added_bills += 1
+
+    if new_sales:
+        st.session_state.sales_df = sort_sales_df(
+            pd.concat([st.session_state.sales_df, pd.DataFrame(new_sales)], ignore_index=True)
+        )[SALES_COLUMNS]
+        st.success(f"✅ {added_bills} naye invoices ({len(new_sales)} trips) `Sales_Data` me add ho gaye!")
+
+    if new_parties:
+        combined_parties = pd.concat([st.session_state.party_df, pd.DataFrame(new_parties)], ignore_index=True)
+        combined_parties = combined_parties.drop_duplicates(subset=["Party Name"], keep="first").reset_index(drop=True)
+        st.session_state.party_df = combined_parties[PARTY_COLUMNS]
+
+    if new_skipped:
+        st.session_state.skipped_df = pd.concat(
+            [st.session_state.skipped_df, pd.DataFrame(new_skipped)], ignore_index=True
+        ).drop_duplicates(subset=["Source File"])[MISSING_COLUMNS]
+
+    if skipped_files:
+        st.info("⏭️ Duplicate/mismatch files skip kiye gaye: " + ", ".join(skipped_files))
+    if error_files:
+        with st.expander(f"⚠️ {len(error_files)} files me issue aaya"):
+            for err in error_files:
+                st.write(err)
+
+
+def find_missing_invoices(sales_df: pd.DataFrame, skipped_df: pd.DataFrame) -> pd.DataFrame:
+    if sales_df.empty or "Invoice No." not in sales_df.columns:
+        return pd.DataFrame(columns=MISSING_COLUMNS)
+    valid_nums = sales_df["Invoice No."].apply(extract_bill_number_int).dropna().astype(int).unique().tolist()
+    if not valid_nums:
+        return pd.DataFrame(columns=MISSING_COLUMNS)
+
+    existing_set = set(valid_nums)
+    start_num = 1 if min(valid_nums) > 1 else min(valid_nums)
+    missing_nums = [n for n in range(start_num, max(valid_nums) + 1) if n not in existing_set]
+
+    skip_map = {}
+    if not skipped_df.empty:
+        for _, r in skipped_df.iterrows():
+            exp_num = extract_bill_number_int(r.get("Missing / Expected Bill No", ""))
+            if exp_num is not None:
+                skip_map[exp_num] = r.to_dict()
+
+    out = []
+    for m in missing_nums:
+        if m in skip_map:
+            out.append(skip_map[m])
+        else:
+            out.append({
+                "Missing / Expected Bill No": f"{m:02d}",
+                "Status": "PDF Not Uploaded",
+                "PDF Printed Bill No": "",
+                "Party Name": "",
+                "Source File": "",
+            })
+    return pd.DataFrame(out)[MISSING_COLUMNS] if out else pd.DataFrame(columns=MISSING_COLUMNS)
+
+
+def write_sales_and_party_to_workbook(
+    sales_df: pd.DataFrame,
+    party_df: pd.DataFrame,
+    missing_df: pd.DataFrame,
+    template_bytes: Optional[bytes],
+) -> bytes:
+    """
+    If template_bytes is provided, injects Sales_Data & Party_Master directly into
+    Saikrupa_Auto_Invoice_Generator_2_Formats-v2.xlsx while preserving Format_1 & Format_2!
+    """
+    if template_bytes:
+        wb = openpyxl.load_workbook(io.BytesIO(template_bytes))
+    else:
+        wb = openpyxl.Workbook()
+        ws_default = wb.active
+        ws_default.title = "Sales_Data"
+        wb.create_sheet("Party_Master")
+
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True, size=11)
+    thin = Side(style="thin", color="D9D9D9")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    # --- 1. Populate Sales_Data (Columns A to Q with exact Auto-Invoice Helper Formulas) ---
+    ws_s = wb["Sales_Data"] if "Sales_Data" in wb.sheetnames else wb.create_sheet("Sales_Data")
+    full_sales_headers = SALES_COLUMNS + [
+        "Helper: F1 Trip Seq",
+        "Helper: Prod+Rate Key",
+        "Helper: F1 Unique Seq",
+        "Helper: F2 Trip Seq",
+    ]
+
+    # Clear old data rows (Row 2 onwards)
+    if ws_s.max_row > 1:
+        ws_s.delete_rows(2, ws_s.max_row - 1)
+
+    if not template_bytes:
+        for c_idx, h in enumerate(full_sales_headers, start=1):
+            cell = ws_s.cell(row=1, column=c_idx, value=h)
+            cell.fill, cell.font = header_fill, header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+        ws_s.freeze_panes = "A2"
+
+    for idx, row in sales_df.iterrows():
+        r = idx + 2
+        inv_val = clean_invoice_no_val(row["Invoice No."])
+        inv_dt = parse_date_obj(row["Invoice Date"])
+        disp_dt = parse_date_obj(row["Dispatch Date"])
+
+        ws_s.cell(row=r, column=1, value=inv_val)
+        c_inv_dt = ws_s.cell(row=r, column=2, value=inv_dt if inv_dt else row["Invoice Date"])
+        c_inv_dt.number_format = "dd-mmm-yyyy"
+        ws_s.cell(row=r, column=3, value=row["Party Name"])
+        c_disp_dt = ws_s.cell(row=r, column=4, value=disp_dt if disp_dt else row["Dispatch Date"])
+        c_disp_dt.number_format = "dd-mmm-yyyy"
+        ws_s.cell(row=r, column=5, value=clean_challan_val(row["Challan No."]))
+        ws_s.cell(row=r, column=6, value=row["Vehicle No."])
+        ws_s.cell(row=r, column=7, value=row["Material / Metal"])
+        ws_s.cell(row=r, column=8, value=str(row["HSN Code"]) if pd.notna(row["HSN Code"]) else "")
+        c_qty = ws_s.cell(row=r, column=9, value=float(row["Qty (Ton)"]))
+        c_qty.number_format = "#,##0.00"
+        c_rate = ws_s.cell(row=r, column=10, value=float(row["Rate (₹/Ton)"]))
+        c_rate.number_format = "#,##0.00"
+        royalty = row["Royalty Brass"]
+        ws_s.cell(row=r, column=11, value=None if pd.isna(royalty) or royalty == "" else royalty)
+
+        # Column L: Taxable Amount Formula
+        c_amt = ws_s.cell(row=r, column=12, value=f'=IF(I{r}="","",ROUND(I{r}*J{r},2))')
+        c_amt.number_format = "#,##0.00"
+        ws_s.cell(row=r, column=13, value=None if pd.isna(row["Remarks"]) or row["Remarks"] == "" else row["Remarks"])
+
+        # Columns N, O, P, Q: Exact Helper Formulas for Format_1_Consolidated & Format_2_Detailed
+        ws_s.cell(
+            row=r,
+            column=14,
+            value=f'=IF(AND(A{r}<>"",A{r}=\'Format_1_Consolidated\'!$L$6),COUNTIF(INDIRECT("A2:A"&ROW()),\'Format_1_Consolidated\'!$L$6),"")',
+        )
+        ws_s.cell(
+            row=r,
+            column=15,
+            value=f'=IF(A{r}="","",A{r}&"|"&G{r}&"|"&TEXT(J{r},"0.00"))',
+        )
+        ws_s.cell(
+            row=r,
+            column=16,
+            value=f'=IF(AND(A{r}<>"",A{r}=\'Format_1_Consolidated\'!$L$6,COUNTIF(INDIRECT("O2:O"&ROW()),O{r})=1),MAX(INDIRECT("P1:P"&ROW()-1))+1,"")',
+        )
+        ws_s.cell(
+            row=r,
+            column=17,
+            value=f'=IF(AND(A{r}<>"",A{r}=\'Format_2_Detailed\'!$F$6),COUNTIF(INDIRECT("A2:A"&ROW()),\'Format_2_Detailed\'!$F$6),"")',
+        )
+
+        for c_i in range(1, 14):
+            ws_s.cell(row=r, column=c_i).border = border
+
+    # --- 2. Populate Party_Master ---
+    ws_p = wb["Party_Master"] if "Party_Master" in wb.sheetnames else wb.create_sheet("Party_Master")
+    if ws_p.max_row > 1:
+        ws_p.delete_rows(2, ws_p.max_row - 1)
+
+    if not template_bytes:
+        for c_idx, h in enumerate(PARTY_COLUMNS, start=1):
+            cell = ws_p.cell(row=1, column=c_idx, value=h)
+            cell.fill, cell.font = header_fill, header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+        ws_p.freeze_panes = "A2"
+
+    for idx, row in party_df.iterrows():
+        r = idx + 2
+        for c_idx, col_name in enumerate(PARTY_COLUMNS, start=1):
+            val = row[col_name]
+            ws_p.cell(row=r, column=c_idx, value=None if pd.isna(val) else val)
+            ws_p.cell(row=r, column=c_idx).border = border
+
+    # --- 3. Populate Missing_Invoices ---
+    if not missing_df.empty:
+        ws_m = wb["Missing_Invoices"] if "Missing_Invoices" in wb.sheetnames else wb.create_sheet("Missing_Invoices")
+        if ws_m.max_row > 0:
+            ws_m.delete_rows(1, ws_m.max_row)
+        for c_idx, h in enumerate(MISSING_COLUMNS, start=1):
+            cell = ws_m.cell(row=1, column=c_idx, value=h)
+            cell.fill, cell.font = header_fill, header_font
+        for idx, row in missing_df.iterrows():
+            r = idx + 2
+            for c_idx, col_name in enumerate(MISSING_COLUMNS, start=1):
+                ws_m.cell(row=r, column=c_idx, value=row[col_name])
+
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+# ==========================================
+# SESSION STATE
+# ==========================================
+if "sales_df" not in st.session_state:
+    st.session_state.sales_df = pd.DataFrame(columns=SALES_COLUMNS)
+if "party_df" not in st.session_state:
+    st.session_state.party_df = pd.DataFrame(columns=PARTY_COLUMNS)
+if "skipped_df" not in st.session_state:
+    st.session_state.skipped_df = pd.DataFrame(columns=MISSING_COLUMNS)
+if "template_bytes" not in st.session_state:
+    st.session_state.template_bytes = None
+
+# ==========================================
+# SIDEBAR: TEMPLATE UPLOAD
+# ==========================================
+with st.sidebar:
+    st.header("1️⃣ Auto-Invoice Template Upload Karein")
+    st.caption("Apna `Saikrupa_Auto_Invoice_Generator_2_Formats-v2.xlsx` upload karein taaki data seedha usi me save ho.")
+    with st.form("load_template_form", clear_on_submit=True):
+        tpl_file = st.file_uploader("Upload Saikrupa Excel Template (.xlsx)", type=["xlsx"])
+        load_existing_rows = st.checkbox("Template me purana data bhi saath rakhein", value=False)
+        tpl_clicked = st.form_submit_button("📥 Load Template", use_container_width=True)
+
+    if tpl_clicked and tpl_file is not None:
+        try:
+            raw_tpl = tpl_file.getvalue()
+            st.session_state.template_bytes = raw_tpl
+            if load_existing_rows:
+                xls = pd.ExcelFile(io.BytesIO(raw_tpl))
+                if "Sales_Data" in xls.sheet_names:
+                    s_df = pd.read_excel(xls, sheet_name="Sales_Data")
+                    for c in SALES_COLUMNS:
+                        if c not in s_df.columns:
+                            s_df[c] = None
+                    s_df = s_df[s_df["Invoice No."].notna()][SALES_COLUMNS]
+                    st.session_state.sales_df = s_df.reset_index(drop=True)
+                if "Party_Master" in xls.sheet_names:
+                    p_df = pd.read_excel(xls, sheet_name="Party_Master")
+                    for c in PARTY_COLUMNS:
+                        if c not in p_df.columns:
+                            p_df[c] = None
+                    p_df = p_df[p_df["Party Name"].notna()][PARTY_COLUMNS]
+                    st.session_state.party_df = p_df.reset_index(drop=True)
+            st.success("✅ Template load ho gaya! Ab PDFs extract karke seedha isi me download karein.")
+        except Exception as e:
+            st.error(f"Error: {e}")
+
+    if st.session_state.template_bytes is not None:
+        st.info("📄 Template Active: Format_1 & Format_2 preserved")
+
+    st.divider()
+    overwrite_duplicates = st.checkbox("Duplicate Invoice No. overwrite karein", value=False)
+    if st.button("🗑️ Clear Current Session Data", use_container_width=True):
+        st.session_state.sales_df = pd.DataFrame(columns=SALES_COLUMNS)
+        st.session_state.party_df = pd.DataFrame(columns=PARTY_COLUMNS)
+        st.session_state.skipped_df = pd.DataFrame(columns=MISSING_COLUMNS)
+        st.rerun()
+
+# ==========================================
+# MAIN AREA: UPLOAD PDFs
+# ==========================================
+st.subheader("2️⃣ Invoices PDF Upload Karein")
+upload_tab1, upload_tab2 = st.tabs(["🚀 Google Drive Link (Fastest)", "📁 Direct Upload (1–15 files)"])
+
+with upload_tab1:
+    with st.form("gdrive_form", clear_on_submit=True):
+        gdrive_url = st.text_input("Google Drive ZIP / PDF Link paste karein", placeholder="https://drive.google.com/file/d/xxxxxxxxxxxx/view?usp=sharing")
+        gdrive_clicked = st.form_submit_button("⚡ Fetch from Google Drive & Extract", type="primary", use_container_width=True)
+    if gdrive_clicked:
+        if not gdrive_url.strip():
+            st.error("Kripya Google Drive ka link paste karein.")
+        else:
+            try:
+                with st.spinner("Google Drive se file fetch ho rahi hai..."):
+                    pdf_items = download_from_gdrive(gdrive_url)
+                process_pdf_batch(pdf_items, overwrite_duplicates)
+            except Exception as e:
+                st.error(f"❌ Error: {e}")
+
+with upload_tab2:
+    with st.form("direct_upload_form", clear_on_submit=True):
+        uploaded_files = st.file_uploader("1 ZIP file ya kam PDFs select karein", type=["zip", "pdf"], accept_multiple_files=True)
+        direct_clicked = st.form_submit_button("⚡ Extract & Update Data", type="primary", use_container_width=True)
+    if direct_clicked and uploaded_files:
+        with st.spinner("Files unpack ho rahi hain..."):
+            pdf_items = extract_pdfs_from_uploads(uploaded_files)
+        process_pdf_batch(pdf_items, overwrite_duplicates)
+
+# ==========================================
+# PREVIEW & DOWNLOAD
+# ==========================================
+if not st.session_state.sales_df.empty:
+    st.divider()
+    missing_df = find_missing_invoices(st.session_state.sales_df, st.session_state.skipped_df)
+    if not missing_df.empty:
+        miss_list = missing_df["Missing / Expected Bill No"].dropna().astype(str).unique().tolist()
+        st.warning(f"⚠️ **Missing / Mismatch Invoices:** {', '.join(miss_list)}")
+    else:
+        st.success("✅ Koi bhi invoice number sequence me missing nahi hai!")
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Total Invoices", st.session_state.sales_df["Invoice No."].nunique())
+    col2.metric("Total Trips", len(st.session_state.sales_df))
+    col3.metric("Total Parties", len(st.session_state.party_df))
+    col4.metric("Total Taxable (₹)", f"₹ {st.session_state.sales_df['Taxable Amount (₹)'].sum():,.2f}")
+
+    tab1, tab2, tab3 = st.tabs(["📊 Sales_Data", "🏢 Party_Master", "⚠️ Missing Invoices"])
+    with tab1:
+        st.dataframe(st.session_state.sales_df, use_container_width=True, hide_index=True)
+    with tab2:
+        st.dataframe(st.session_state.party_df, use_container_width=True, hide_index=True)
+    with tab3:
+        st.dataframe(missing_df, use_container_width=True, hide_index=True) if not missing_df.empty else st.write("No missing invoices found.")
+
+    excel_bytes = write_sales_and_party_to_workbook(
+        st.session_state.sales_df,
+        st.session_state.party_df,
+        missing_df,
+        st.session_state.template_bytes,
+    )
+    out_filename = (
+        f"Saikrupa_Auto_Invoice_Updated_{datetime.now().strftime('%d%m%Y')}.xlsx"
+        if st.session_state.template_bytes
+        else f"Saikrupa_Sales_And_Party_Data_{datetime.now().strftime('%d%m%Y')}.xlsx"
+    )
+    st.download_button(
+        label="⬇️ Download Ready-to-Use Auto Invoice Excel (.xlsx)",
+        data=excel_bytes,
+        file_name=out_filename,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+        use_container_width=True,
+    )
